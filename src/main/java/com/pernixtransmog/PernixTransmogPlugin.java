@@ -7,10 +7,7 @@ import java.util.Set;
 import javax.inject.Inject;
 import net.runelite.api.Actor;
 import net.runelite.api.Client;
-import net.runelite.api.EquipmentInventorySlot;
 import net.runelite.api.GameState;
-import net.runelite.api.Item;
-import net.runelite.api.ItemContainer;
 import net.runelite.api.Model;
 import net.runelite.api.ModelData;
 import net.runelite.api.Perspective;
@@ -21,6 +18,7 @@ import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.coords.WorldArea;
 import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.GameStateChanged;
+import net.runelite.api.events.PlayerChanged;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.ItemID;
 import net.runelite.api.kit.KitType;
@@ -243,8 +241,39 @@ public class PernixTransmogPlugin extends Plugin
 		{
 			eq[SLOTS[i]] = hidden[i];
 		}
-		p.getPlayerComposition().setHash();
+		// not telling the game: it would forget the model we show, and need milliseconds to make it again
+		// next frame. Its screens copy the parts and work out the rest themselves.
 	}
+
+	/** The outfit we last told the game about, which it draws until told otherwise; null if it is the one it set itself. */
+	private int[] told;
+	/** Whether the game set the appearance since the last frame. */
+	private boolean newLook;
+
+	/**
+	 * Tells the game to draw the outfit that is in place now. Only when needed: for some characters the game
+	 * forgets the finished model every time it is told, even if nothing changed.
+	 */
+	private void tell(PlayerComposition comp, boolean ours)
+	{
+		if (comp == null || (told == null ? !ours : java.util.Arrays.equals(told, comp.getEquipmentIds())))
+		{
+			return;
+		}
+		TorsoController.tell(comp);
+		told = ours ? comp.getEquipmentIds().clone() : null;
+	}
+
+	@Subscribe
+	public void onPlayerChanged(PlayerChanged e)
+	{
+		if (e.getPlayer() == client.getLocalPlayer())
+		{
+			told = null; // the game set the outfit
+			newLook = true;
+		}
+	}
+
 	/** Which Masori pieces are worn, so shown as Pernix; otherwise the player's own item shows. */
 	private boolean hood, body, legs;
 
@@ -283,6 +312,7 @@ public class PernixTransmogPlugin extends Plugin
 			if (e.getGameState() == GameState.LOGIN_SCREEN || e.getGameState() == GameState.HOPPING)
 			{
 				hidden = null;
+				told = null;
 				released = false; // while the map loads we keep our appearance, so keep the real one too
 			}
 		}
@@ -297,6 +327,7 @@ public class PernixTransmogPlugin extends Plugin
 		if (client.getGameState() != GameState.LOGGED_IN || comp == null || client.getItemContainer(InventoryID.WORN) == null)
 		{
 			removeArmour();
+			tell(comp, false);
 			return;
 		}
 
@@ -306,22 +337,19 @@ public class PernixTransmogPlugin extends Plugin
 		{
 			now[i] = eq[SLOTS[i]];
 		}
-		boolean headWorn = wearing(EquipmentInventorySlot.HEAD, MASORI_MASKS);
-		boolean bodyWorn = wearing(EquipmentInventorySlot.BODY, MASORI_BODIES);
-		boolean legsWorn = wearing(EquipmentInventorySlot.LEGS, MASORI_CHAPS);
 		// between frames the real outfit is in place, see AfterScene
 		boolean same = java.util.Arrays.equals(now, released ? hidden : written);
-		boolean fromGame = released || !same;
+		boolean fromGame = released || newLook || !same;
 		released = false;
-		if (hidden == null || !same || (hood && !headWorn) || (body && !bodyWorn) || (legs && !legsWorn))
+		if (hidden == null || newLook || !same)
 		{
-			// new appearance from the game: remember it so it can be put back
-			// (after taking a piece off the game sends the real appearance again, so what is there now is right)
-			hidden = now;
+			hidden = now; // new appearance from the game: remember it so it can be put back
 		}
-		hood = headWorn && wears(hidden, KitType.HEAD, MASORI_MASKS);
-		body = bodyWorn && wears(hidden, KitType.TORSO, MASORI_BODIES);
-		legs = legsWorn && wears(hidden, KitType.LEGS, MASORI_CHAPS);
+		newLook = false;
+		// by the appearance alone: the worn items can arrive a few frames before or after it
+		hood = wears(hidden, KitType.HEAD, MASORI_MASKS);
+		body = wears(hidden, KitType.TORSO, MASORI_BODIES);
+		legs = wears(hidden, KitType.LEGS, MASORI_CHAPS);
 		learnJaw(comp.isFemale(), fromGame);
 		boolean creature = comp.getTransformedNpcId() != -1; // as by a monkey greegree
 		if ((hood || body || legs) && (creature || !armourReady(comp.isFemale())))
@@ -335,8 +363,8 @@ public class PernixTransmogPlugin extends Plugin
 			{
 				eq[SLOTS[i]] = want[i];
 			}
-			comp.setHash();
 		}
+		tell(comp, hood || body || legs);
 		written = want;
 		equipmentScreen.prepare(hood || body || legs);
 		if (hood || body || legs)
@@ -444,13 +472,6 @@ public class PernixTransmogPlugin extends Plugin
 			w[i] = kit < 0 ? 0 : PlayerComposition.KIT_OFFSET + kit;
 		}
 		return w;
-	}
-
-	private boolean wearing(EquipmentInventorySlot slot, Set<Integer> items)
-	{
-		ItemContainer worn = client.getItemContainer(InventoryID.WORN);
-		Item item = worn == null ? null : worn.getItem(slot.getSlotIdx());
-		return item != null && items.contains(item.getId());
 	}
 
 	/** Makes the armour if needed. False while the game is still downloading parts of it; then it is tried again. */
@@ -681,8 +702,8 @@ public class PernixTransmogPlugin extends Plugin
 			{
 				eq[SLOTS[i]] = hidden[i];
 			}
-			p.getPlayerComposition().setHash();
 		}
+		tell(p.getPlayerComposition(), false);
 		hidden = null;
 		released = false;
 	}

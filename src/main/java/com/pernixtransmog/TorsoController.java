@@ -405,12 +405,18 @@ class TorsoController extends RuneLiteObjectController
 		actionId = p.getAnimation();
 		pose = sync(pose, p.getPoseAnimation(), poseId, p.getPoseAnimationFrame());
 		poseId = p.getPoseAnimation();
+		return posed(body, p);
+	}
+
+	/** A model in the player's current pose, see {@link #poseBody}. */
+	private Model posed(Model m, Player p)
+	{
 		if (action != null)
 		{
 			// like the game: the idle stance is not mixed into an action, only walking and running are
-			return poseId == p.getIdlePoseAnimation() || pose == null ? action.animate(body) : action.animate(body, pose);
+			return poseId == p.getIdlePoseAnimation() || pose == null ? action.animate(m) : action.animate(m, pose);
 		}
-		return pose != null ? pose.animate(body) : body;
+		return pose != null ? pose.animate(m) : m;
 	}
 
 	/** Body points in the player's current pose, as x, y and z arrays. */
@@ -668,22 +674,39 @@ class TorsoController extends RuneLiteObjectController
 		{
 			return null;
 		}
-		int all, from, after;
-		try
+		int all = faces(p), from, after;
+		int[] known = knownItems.get(key(saved, slot, all));
+		int[] sizes = known == null ? sizes(saved, all) : null;
+		if (sizes != null)
 		{
-			all = faces(p);
-			java.util.Arrays.fill(eq, 0, slot, 0);
-			comp.setHash();
-			from = faces(p);
-			eq[slot] = 0;
-			comp.setHash();
-			after = faces(p);
+			from = all;
+			for (int i = 0; i < slot; i++)
+			{
+				from -= sizes[i];
+			}
+			known = new int[]{from, from - sizes[slot]};
 		}
-		finally
+		if (known == null)
 		{
-			System.arraycopy(saved, 0, eq, 0, eq.length);
-			comp.setHash();
+			try
+			{
+				java.util.Arrays.fill(eq, 0, slot, 0);
+				comp.setHash();
+				from = faces(p);
+				eq[slot] = 0;
+				comp.setHash();
+				after = faces(p);
+			}
+			finally
+			{
+				System.arraycopy(saved, 0, eq, 0, eq.length);
+				comp.setHash();
+			}
+			known = new int[]{from, after};
 		}
+		knownItems.put(key(saved, slot, all), known);
+		from = known[0];
+		after = known[1];
 		Model m = p.getModel();
 		if (m == null || from < 0 || after < 0 || after >= from || from > all || m.getFaceCount() != all)
 		{
@@ -715,13 +738,68 @@ class TorsoController extends RuneLiteObjectController
 	/** The replaced slots and what is really worn in them. */
 	private int[] realSlots, realParts;
 	/** First and last face of each own item, in the shown and in the real outfit, and what they were found for. */
-	private int[][] shownFaces, realFaces;
+	private int[][] shownFaces;
 	private int[] ownKey;
-	private int shownCount, realCount;
+	private int shownCount;
 	/** For hands and boots: which side each corner is on. */
 	private final int[][] ownSide = new int[OWN.length][];
 	/** Positions of the own items' face corners in the real outfit's pose; null if unknown. */
-	private final float[][] ownAt = new float[OWN.length][];
+	private float[][] ownAt = new float[OWN.length][];
+
+	/** Where the own items are in the shown and in the real outfit's model. */
+	private static class Ranges
+	{
+		int[][] shown, real;
+		int realCount = -2;
+	}
+
+	/**
+	 * What was read from the outfits, to not read it again. Changing the outfit makes the game forget the
+	 * model it made for the one before, and making a model again takes milliseconds, so doing that every
+	 * frame would cost most of the frame rate.
+	 */
+	private final java.util.Map<java.util.List<Integer>, Ranges> knownRanges = recent(64);
+	private final java.util.Map<java.util.List<Integer>, float[][]> knownPoses = recent(400);
+	private final java.util.Map<java.util.List<Integer>, int[]> knownItems = recent(64);
+	/** Our own copies of the real outfit, posed without the game. */
+	private final java.util.Map<java.util.List<Integer>, Model> copies = recent(32);
+	/** Per animation, in how many poses our copy was the same as the game's model, or -1 if it once was not. */
+	private final java.util.Map<java.util.List<Integer>, Integer> trusted = recent(2000);
+	/** In how many poses it must be the same before the game is no longer asked, and what counts as the same. */
+	private static final int ENOUGH = 2;
+	private static final float SAME = 0.05f;
+	/**
+	 * Per outfit, the game cycle in which everything is read once more, as parts of new clothes may still
+	 * have been downloading; -1 if that is done or not needed.
+	 */
+	private final java.util.Map<java.util.List<Integer>, Integer> readAgain = recent(64);
+	private OutfitLoader loader;
+
+	private static <V> java.util.Map<java.util.List<Integer>, V> recent(int most)
+	{
+		return new java.util.LinkedHashMap<java.util.List<Integer>, V>(16, 0.75f, true)
+		{
+			@Override
+			protected boolean removeEldestEntry(java.util.Map.Entry<java.util.List<Integer>, V> eldest)
+			{
+				return size() > most;
+			}
+		};
+	}
+
+	private static java.util.List<Integer> key(int[] outfit, int... more)
+	{
+		java.util.List<Integer> k = new java.util.ArrayList<>(outfit.length + more.length);
+		for (int v : outfit)
+		{
+			k.add(v);
+		}
+		for (int v : more)
+		{
+			k.add(v);
+		}
+		return k;
+	}
 
 	/** What the player really wears in the replaced slots. */
 	void realOutfit(int[] slots, int[] parts)
@@ -737,22 +815,78 @@ class TorsoController extends RuneLiteObjectController
 	 */
 	private void readRealPose(Player p)
 	{
-		java.util.Arrays.fill(ownAt, null);
+		ownAt = new float[OWN.length][];
 		if (realSlots == null || realParts == null)
 		{
 			return;
 		}
 		net.runelite.api.PlayerComposition comp = p.getPlayerComposition();
 		int[] eq = comp.getEquipmentIds(), shown = eq.clone();
-		int[] key = java.util.Arrays.copyOf(shown, shown.length + realParts.length);
-		System.arraycopy(realParts, 0, key, shown.length, realParts.length);
-		boolean fresh = !java.util.Arrays.equals(key, ownKey) || faces(p) != shownCount;
-		if (fresh)
+		int[] outfit = java.util.Arrays.copyOf(shown, shown.length + realParts.length);
+		System.arraycopy(realParts, 0, outfit, shown.length, realParts.length);
+		boolean changed = !java.util.Arrays.equals(outfit, ownKey);
+		ownKey = outfit;
+		java.util.List<Integer> clothes = key(outfit);
+		int again = readAgain.computeIfAbsent(clothes, k -> client.getGameCycle() + 100);
+		if (again >= 0 && client.getGameCycle() >= again)
 		{
-			ownKey = key;
-			shownCount = faces(p);
-			shownFaces = ownFaces(p);
+			readAgain.put(clothes, -1);
+			knownRanges.clear();
+			knownPoses.clear();
+			knownItems.clear();
+			copies.clear();
+			trusted.clear();
+		}
+		int count = faces(p);
+		if (!knownRanges.containsKey(key(outfit, count)))
+		{
+			tell(comp); // something else may have made the game draw another outfit
+			count = faces(p);
+		}
+		if (changed || count != shownCount)
+		{
 			java.util.Arrays.fill(ownSide, null);
+		}
+		shownCount = count;
+		java.util.List<Integer> pose = key(outfit, shownCount, p.getAnimation(), p.getAnimationFrame(),
+			p.getPoseAnimation(), p.getPoseAnimationFrame(), p.getIdlePoseAnimation());
+		Ranges r = knownRanges.get(key(outfit, shownCount));
+		float[][] known = r == null ? null : knownPoses.get(pose);
+		if (known != null)
+		{
+			shownFaces = r.shown;
+			ownAt = known;
+			return;
+		}
+		if (r == null)
+		{
+			r = new Ranges();
+			int[] real = shown.clone();
+			for (int i = 0; i < realSlots.length; i++)
+			{
+				real[realSlots[i]] = realParts[i];
+			}
+			int[] sizes = sizes(shown, count), realSizes = sizes(real, -1);
+			r.shown = sizes == null ? ownFaces(p) : ownFaces(shown, sizes);
+			if (realSizes != null)
+			{
+				r.real = ownFaces(real, realSizes);
+				r.realCount = java.util.Arrays.stream(realSizes).sum(); // compared with the game's model below
+			}
+			if (sizes != null && realSizes != null)
+			{
+				readAgain.put(clothes, -1); // everything is downloaded
+			}
+			knownRanges.put(key(outfit, shownCount), r);
+		}
+		shownFaces = r.shown;
+		java.util.List<Integer> moves = key(outfit, shownCount, p.getAnimation(), p.getPoseAnimation(), p.getIdlePoseAnimation());
+		int trust = trusted.getOrDefault(moves, 0);
+		float[][] copied = trust < 0 || r.real == null ? null : fromCopy(p, r);
+		if (copied != null && trust >= ENOUGH)
+		{
+			ownAt = copied;
+			return;
 		}
 		try
 		{
@@ -760,19 +894,33 @@ class TorsoController extends RuneLiteObjectController
 			{
 				eq[realSlots[i]] = realParts[i];
 			}
-			comp.setHash();
-			if (fresh || faces(p) != realCount)
+			tell(comp);
+			if (faces(p) != r.realCount)
 			{
-				realCount = faces(p);
-				realFaces = ownFaces(p);
+				r.realCount = faces(p);
+				r.real = ownFaces(p);
+				copied = null; // made with the old places
 			}
 			Model m = p.getModel();
 			for (int i = 0; m != null && i < OWN.length; i++)
 			{
-				int[] a = shownFaces[i], b = realFaces[i];
+				int[] a = r.shown[i], b = r.real[i];
 				if (a != null && b != null && a[1] - a[0] == b[1] - b[0])
 				{
 					ownAt[i] = corners(m, b);
+				}
+			}
+			if (m != null)
+			{
+				knownPoses.put(pose, ownAt);
+				if (copied != null)
+				{
+					boolean same = same(copied, ownAt);
+					trusted.put(moves, same ? trust + 1 : -1);
+					if (!same)
+					{
+						log.debug("own copy of the outfit differs in animation {}, pose {}", p.getAnimation(), p.getPoseAnimation());
+					}
 				}
 			}
 		}
@@ -781,6 +929,136 @@ class TorsoController extends RuneLiteObjectController
 			System.arraycopy(shown, 0, eq, 0, eq.length);
 			comp.setHash();
 		}
+	}
+
+	/**
+	 * Tells the game to draw the outfit that is in place now. It keeps the model of an outfit under a number,
+	 * and if something else told it in between, it can have made the model of one outfit under the number of
+	 * another. So first let it forget what it has under the number it uses now.
+	 */
+	static void tell(net.runelite.api.PlayerComposition comp)
+	{
+		int[] eq = comp.getEquipmentIds(), parts = eq.clone();
+		java.util.Arrays.fill(eq, 0);
+		comp.setHash();
+		System.arraycopy(parts, 0, eq, 0, eq.length);
+		comp.setHash();
+	}
+
+	/** Where the own items are in the real outfit's pose, read from our own copy of it; null if there is none. */
+	private float[][] fromCopy(Player p, Ranges r)
+	{
+		int[] real = p.getPlayerComposition().getEquipmentIds().clone();
+		for (int i = 0; i < realSlots.length; i++)
+		{
+			real[realSlots[i]] = realParts[i];
+		}
+		hold(real);
+		java.util.List<Integer> k = key(real);
+		Model copy = copies.get(k);
+		if (copy == null)
+		{
+			copy = loader().load(real);
+			if (copy == null)
+			{
+				return null;
+			}
+			copies.put(k, copy);
+		}
+		Model m = posed(copy, p);
+		float[][] at = new float[OWN.length][];
+		for (int i = 0; i < OWN.length; i++)
+		{
+			int[] a = r.shown[i], b = r.real[i];
+			if (a != null && b != null && a[1] - a[0] == b[1] - b[0])
+			{
+				if (b[0] < 0 || b[1] > m.getFaceCount())
+				{
+					return null;
+				}
+				at[i] = corners(m, b);
+			}
+		}
+		return at;
+	}
+
+	/**
+	 * How many faces the part in each slot has in the player's model, read from the game's files, which is much
+	 * quicker than taking parts off to see. Null if that is not possible, or if they are not count in all (-1: any).
+	 */
+	private int[] sizes(int[] outfit, int count)
+	{
+		int[] parts = outfit.clone();
+		hold(parts);
+		int[] sizes = loader().faces(parts);
+		return sizes == null || count >= 0 && java.util.Arrays.stream(sizes).sum() != count ? null : sizes;
+	}
+
+	private OutfitLoader loader()
+	{
+		if (loader == null)
+		{
+			loader = new OutfitLoader(client, female);
+		}
+		return loader;
+	}
+
+	/** Some actions put something else in the hands. */
+	private void hold(int[] outfit)
+	{
+		if (action != null)
+		{
+			int weapon = net.runelite.api.kit.KitType.WEAPON.getIndex(), shield = net.runelite.api.kit.KitType.SHIELD.getIndex();
+			outfit[shield] = held(action.getAnimation().getLeftHandItem(), outfit[shield]);
+			outfit[weapon] = held(action.getAnimation().getRightHandItem(), outfit[weapon]);
+		}
+	}
+
+	/** {@link #ownFaces(Player)} from the number of faces in each slot. */
+	private int[][] ownFaces(int[] outfit, int[] sizes)
+	{
+		int[] held = new int[outfit.length];
+		java.util.Arrays.fill(held, -1);
+		hold(held); // what an action puts in a hand is not the player's own item, even if it looks the same
+		int[][] out = new int[OWN.length][];
+		for (int i = 0; i < OWN.length; i++)
+		{
+			int slot = OWN[i], from = 0;
+			for (int s = 0; s < slot; s++)
+			{
+				from += sizes[s];
+			}
+			if (outfit[slot] >= net.runelite.api.PlayerComposition.KIT_OFFSET && held[slot] == -1 && sizes[slot] > 0)
+			{
+				out[i] = new int[]{from, from + sizes[slot]};
+			}
+		}
+		return out;
+	}
+
+	/** What an action puts in a hand: -1 leaves it alone, below that empties it, else an item. */
+	private static int held(int item, int worn)
+	{
+		return item == -1 ? worn : item < 0 ? 0 : net.runelite.api.PlayerComposition.ITEM_OFFSET + item;
+	}
+
+	private static boolean same(float[][] a, float[][] b)
+	{
+		for (int i = 0; i < a.length; i++)
+		{
+			if ((a[i] == null) != (b[i] == null) || a[i] != null && a[i].length != b[i].length)
+			{
+				return false;
+			}
+			for (int j = 0; a[i] != null && j < a[i].length; j++)
+			{
+				if (!(Math.abs(a[i][j] - b[i][j]) <= SAME))
+				{
+					return false;
+				}
+			}
+		}
+		return true;
 	}
 
 	/** First and last (exclusive) face of each own item in the current outfit; the game joins items in slot order. */
