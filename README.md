@@ -2,6 +2,8 @@
 
 Shows your Masori armour as the Zarosian ranger's armour, the Pernix look. It is only visual, and only you can see it.
 
+> **Note:** This plugin is fully playable, but you may see some graphical glitches. I'm still updating it and fixing bugs as they're found. Found one? [Open an issue](https://github.com/USERNAME/REPO/issues) or message me on Discord: `brrr_`
+
 ## Male
 
 ![Male character with the Pernix mask, from every side](images/male-pernix-mask.png)
@@ -59,3 +61,5 @@ Shows your Masori armour as the Zarosian ranger's armour, the Pernix look. It is
 - It doesn't change other players or NPCs. If someone stands on your exact tile they are hidden behind you, as the game does itself.
 
 Turn the plugin off and your Masori looks normal again.
+
+
