@@ -2,7 +2,7 @@
 
 Shows your Masori armour as the Zarosian ranger's armour, the Pernix look. It is only visual, and only you can see it.
 
-> **Note:** This plugin is fully playable, but you may see some graphical glitches. I'm still updating it and fixing bugs as they're found. Found one? [Open an issue](https://github.com/blazemondota2/pernix-transmog/issues) or join [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/YOURCODE)
+> **Note:** This plugin is fully playable, but you may see some graphical glitches. I'm still updating it and fixing bugs as they're found. Found one? [Open an issue](https://github.com/blazemondota2/pernix-transmog/issues) or join [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.gg/kZUS5hDeP6)
 
 ## Male
 
