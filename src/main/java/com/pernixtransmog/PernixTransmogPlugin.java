@@ -3,9 +3,17 @@ package com.pernixtransmog;
 import com.google.inject.Provides;
 import java.awt.Dimension;
 import java.awt.Graphics2D;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.Iterator;
+import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import javax.inject.Inject;
 import net.runelite.api.Actor;
+import net.runelite.api.ActorSpotAnim;
 import net.runelite.api.Client;
 import net.runelite.api.GameState;
 import net.runelite.api.Model;
@@ -14,19 +22,25 @@ import net.runelite.api.Perspective;
 import net.runelite.api.Player;
 import net.runelite.api.PlayerComposition;
 import net.runelite.api.Renderable;
+import net.runelite.api.WorldType;
+import net.runelite.api.WorldView;
 import net.runelite.api.coords.LocalPoint;
 import net.runelite.api.coords.WorldArea;
 import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.PlayerChanged;
+import net.runelite.api.events.PostItemComposition;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.ItemID;
+import net.runelite.api.gameval.VarbitID;
 import net.runelite.api.kit.KitType;
 import net.runelite.client.callback.ClientThread;
 import net.runelite.client.callback.RenderCallback;
 import net.runelite.client.callback.RenderCallbackManager;
 import net.runelite.client.config.ConfigManager;
 import net.runelite.client.eventbus.Subscribe;
+import net.runelite.client.events.ConfigChanged;
+import net.runelite.client.party.PartyService;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
 import net.runelite.client.ui.overlay.Overlay;
@@ -37,7 +51,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 @PluginDescriptor(
-	name = "Pernix Transmog",
+	name = "Pernixify",
 	description = "Shows the Zarosian ranger's armour in place of your Masori armour",
 	tags = {"transmog", "cosmetic", "masori", "pernix", "fashion"}
 )
@@ -50,7 +64,7 @@ public class PernixTransmogPlugin extends Plugin
 	/** The forearm piece; its bare hands are hidden so the player's own gloves show. */
 	private static final int FOREARMS_MODEL = 43126;
 	/** Height below which the forearm piece is only the bare hand. */
-	private static final float HAND_TOP = -103;
+	static final float HAND_TOP = -103;
 	/** The eyes lie behind this depth, their glow reaches in front of it. */
 	private static final float EYES_FRONT = -18;
 
@@ -93,23 +107,47 @@ public class PernixTransmogPlugin extends Plugin
 		public boolean addEntity(Renderable renderable, boolean ui)
 		{
 			// the game asks the same question when it fills the right-click list; everyone belongs in there
-			if (ui || !registered || !worldDrawing)
+			if (ui || !worldDrawing || !(renderable instanceof Actor))
 			{
 				return true;
 			}
-			Player p = client.getLocalPlayer();
-			if (renderable == p)
+			if (renderable instanceof Player)
 			{
+				LocalPoint at = ((Player) renderable).getLocalLocation();
+				if (centred(at))
+				{
+					asked.putIfAbsent(at, (Player) renderable);
+				}
+			}
+			if (me != null && me.registered && drawn((Actor) renderable, me))
+			{
+				if (renderable != me.player)
+				{
+					me.copy.sharedAt = client.getGameCycle();
+				}
 				return false;
 			}
-			if (renderable instanceof Actor && underPlayer((Actor) renderable, p))
+			Wearer w = others.isEmpty() ? null : others.get(renderable);
+			if (w != null)
 			{
-				playerCopy.sharedAt = client.getGameCycle();
-				return false;
+				return !w.covered && !w.registered;
 			}
-			return true;
+			// one that is drawn by us takes the tile, see underPlayer; there can be hundreds of characters, so look it up
+			LocalPoint at = tiles.isEmpty() ? null : ((Actor) renderable).getLocalLocation();
+			return at == null || !centred(at) || !tiles.contains(at) || !oneTile((Actor) renderable);
 		}
 	};
+
+	/** The tiles in the middle of which someone else stands whom we draw. */
+	private final Set<LocalPoint> tiles = new HashSet<>();
+	/** On each tile the player the game wanted to draw first, so the one it shows there: in this frame and the last. */
+	private Map<LocalPoint, Player> asked = new HashMap<>(), askedBefore = new HashMap<>();
+
+	/** Whether our drawing of a player takes the place of this character. */
+	private static boolean drawn(Actor actor, Wearer w)
+	{
+		return actor == w.player || underPlayer(actor, w.player);
+	}
 
 	/**
 	 * The game draws only one character per tile, you before anyone else. When it is told to skip you it
@@ -123,7 +161,12 @@ public class PernixTransmogPlugin extends Plugin
 			return false;
 		}
 		LocalPoint a = other.getLocalLocation(), b = p.getLocalLocation();
-		return a != null && a.equals(b) && (b.getX() & 127) == 64 && (b.getY() & 127) == 64 && oneTile(other) && oneTile(p);
+		return a != null && a.equals(b) && centred(b) && oneTile(other) && oneTile(p);
+	}
+
+	private static boolean centred(LocalPoint p)
+	{
+		return p != null && (p.getX() & 127) == 64 && (p.getY() & 127) == 64;
 	}
 
 	/** Closer than this, in any direction, two characters can run through each other (a tile is 128). */
@@ -180,13 +223,17 @@ public class PernixTransmogPlugin extends Plugin
 		return area != null && area.getWidth() == 1;
 	}
 
-	private TorsoController armour;
-	private PlayerController playerCopy;
-	private boolean registered;
-	/** What the player really wears in the replaced slots, so it can be put back, and what we put there. */
-	private int[] hidden, written;
-	/** Whether the player's real outfit is in place now, as it is whenever the world is not being drawn. */
-	private boolean released;
+	private PernixItems items;
+	/** For your necklace and quiver while you wear no Pernix; with it, the armour does this. */
+	private PurpleItems purple;
+	/** You, and the others shown in Pernix. */
+	private Wearer me;
+	private final Map<Player, Wearer> others = new HashMap<>();
+	/** Armour of others who left, to use again: making it takes milliseconds. */
+	private final List<Wearer> spare = new ArrayList<>();
+	private TorsoController.Shared shared = new TorsoController.Shared();
+	@Inject
+	private PartyService party;
 	/** Whether the game is drawing the world now. */
 	private boolean worldDrawing;
 	private EquipmentScreen equipmentScreen;
@@ -208,74 +255,76 @@ public class PernixTransmogPlugin extends Plugin
 		public Dimension render(Graphics2D g)
 		{
 			worldDrawing = false;
-			if (armour != null)
+			purple.restore();
+			shared.restoreColors();
+			if (me != null)
 			{
-				armour.restoreColors();
+				putBack(me);
 			}
-			putBack();
+			others.values().forEach(PernixTransmogPlugin::putBack);
 			return null;
 		}
 	};
 
-	private void putBack()
+	private static void putBack(Wearer w)
 	{
-		Player p = client.getLocalPlayer();
-		if (released || hidden == null || written == null || p == null || p.getPlayerComposition() == null)
+		PlayerComposition comp = w.player.getPlayerComposition();
+		if (w.released || w.hidden == null || w.written == null || comp == null)
 		{
 			return;
 		}
-		int[] eq = p.getPlayerComposition().getEquipmentIds();
+		int[] eq = comp.getEquipmentIds();
+		if (w.fresh != null)
+		{
+			letGo(w, eq);
+			return;
+		}
 		for (int i = 0; i < SLOTS.length; i++)
 		{
-			if (eq[SLOTS[i]] != written[i])
+			if (eq[SLOTS[i]] != w.written[i])
 			{
 				return; // a new appearance from the game
 			}
 		}
-		released = true;
-		if (java.util.Arrays.equals(hidden, written))
+		w.released = true;
+		if (java.util.Arrays.equals(w.hidden, w.written))
 		{
 			return; // no Masori worn, so nothing was replaced
 		}
 		for (int i = 0; i < SLOTS.length; i++)
 		{
-			eq[SLOTS[i]] = hidden[i];
+			eq[SLOTS[i]] = w.hidden[i];
 		}
 		// not telling the game: it would forget the model we show, and need milliseconds to make it again
 		// next frame. Its screens copy the parts and work out the rest themselves.
 	}
 
-	/** The outfit we last told the game about, which it draws until told otherwise; null if it is the one it set itself. */
-	private int[] told;
-	/** Whether the game set the appearance since the last frame. */
-	private boolean newLook;
-
 	/**
 	 * Tells the game to draw the outfit that is in place now. Only when needed: for some characters the game
 	 * forgets the finished model every time it is told, even if nothing changed.
 	 */
-	private void tell(PlayerComposition comp, boolean ours)
+	private static void tell(Wearer w, PlayerComposition comp, boolean ours)
 	{
-		if (comp == null || (told == null ? !ours : java.util.Arrays.equals(told, comp.getEquipmentIds())))
+		if (comp == null || (w.told == null ? !ours : java.util.Arrays.equals(w.told, comp.getEquipmentIds())))
 		{
 			return;
 		}
 		TorsoController.tell(comp);
-		told = ours ? comp.getEquipmentIds().clone() : null;
+		w.told = ours ? comp.getEquipmentIds().clone() : null;
 	}
 
 	@Subscribe
 	public void onPlayerChanged(PlayerChanged e)
 	{
-		if (e.getPlayer() == client.getLocalPlayer())
+		learnJaw(e.getPlayer());
+		Wearer w = me != null && e.getPlayer() == me.player ? me : others.get(e.getPlayer());
+		if (w != null)
 		{
-			told = null; // the game set the outfit
-			newLook = true;
+			w.told = null; // the game set the outfit
+			w.fresh = null;
+			w.newLook = true;
 		}
 	}
-
-	/** Which Masori pieces are worn, so shown as Pernix; otherwise the player's own item shows. */
-	private boolean hood, body, legs;
 
 	@Override
 	protected void startUp()
@@ -284,6 +333,9 @@ public class PernixTransmogPlugin extends Plugin
 		equipmentScreen = new EquipmentScreen(client);
 		overlayManager.add(equipmentScreen);
 		overlayManager.add(afterScene);
+		items = new PernixItems(client);
+		purple = new PurpleItems(client);
+		clientThread.invoke(() -> items.show(config.pernixItems()));
 	}
 
 	@Override
@@ -295,12 +347,37 @@ public class PernixTransmogPlugin extends Plugin
 		clientThread.invoke(() ->
 		{
 			equipmentScreen.restore();
-			restoreParts();
-			removeArmour();
-			armour = null;
+			purple.restore();
+			shared.restoreColors();
+			dropOthers();
+			if (me != null)
+			{
+				restoreParts(me);
+				removeArmour(me);
+			}
+			me = null;
+			spare.clear();
+			asked.clear();
+			askedBefore.clear();
+			shared = new TorsoController.Shared();
 			buildFailed = false;
-			nextTry = 0;
+			items.show(false);
 		});
+	}
+
+	@Subscribe
+	public void onConfigChanged(ConfigChanged e)
+	{
+		if (e.getGroup().equals(PernixTransmogConfig.GROUP) && e.getKey().equals("pernixItems"))
+		{
+			clientThread.invoke(() -> items.show(config.pernixItems()));
+		}
+	}
+
+	@Subscribe
+	public void onPostItemComposition(PostItemComposition e)
+	{
+		items.rename(e.getItemComposition());
 	}
 
 	@Subscribe
@@ -308,12 +385,21 @@ public class PernixTransmogPlugin extends Plugin
 	{
 		if (e.getGameState() != GameState.LOGGED_IN)
 		{
-			removeArmour();
-			if (e.getGameState() == GameState.LOGIN_SCREEN || e.getGameState() == GameState.HOPPING)
+			boolean left = e.getGameState() == GameState.LOGIN_SCREEN || e.getGameState() == GameState.HOPPING;
+			if (left)
 			{
-				hidden = null;
-				told = null;
-				released = false; // while the map loads we keep our appearance, so keep the real one too
+				dropOthers();
+			}
+			others.values().forEach(this::removeArmour);
+			if (me != null)
+			{
+				removeArmour(me);
+			}
+			if (left && me != null)
+			{
+				me.hidden = null;
+				me.told = null;
+				me.released = false; // while the map loads we keep our appearance, so keep the real one too
 			}
 		}
 	}
@@ -322,41 +408,86 @@ public class PernixTransmogPlugin extends Plugin
 	public void onBeforeRender(BeforeRender e)
 	{
 		worldDrawing = true;
+		purple.restore();
+		Map<LocalPoint, Player> old = askedBefore;
+		askedBefore = asked;
+		asked = old;
+		asked.clear();
+		if (client.getGameState() == GameState.LOGGED_IN)
+		{
+			items.paint();
+		}
 		Player p = client.getLocalPlayer();
+		if (p != null && (me == null || me.player != p))
+		{
+			Wearer before = me;
+			me = new Wearer(p, true);
+			if (before != null)
+			{
+				removeArmour(before);
+				take(me, before);
+			}
+		}
 		PlayerComposition comp = p == null ? null : p.getPlayerComposition();
 		if (client.getGameState() != GameState.LOGGED_IN || comp == null || client.getItemContainer(InventoryID.WORN) == null)
 		{
-			removeArmour();
-			tell(comp, false);
+			dropOthers();
+			if (me != null)
+			{
+				removeArmour(me);
+				tell(me, comp, false);
+			}
 			return;
 		}
+		dress(me);
+		equipmentScreen.prepare(me.any());
+		dressOthers(p);
+		if (config.purpleItems() && !me.any())
+		{
+			purple.paint(p);
+		}
+	}
 
+	/** Puts the default body in place of a player's Masori and shows the armour over it. */
+	private void dress(Wearer w)
+	{
+		PlayerComposition comp = w.player.getPlayerComposition();
 		int[] eq = comp.getEquipmentIds();
+		letGo(w, eq);
 		int[] now = new int[SLOTS.length];
 		for (int i = 0; i < SLOTS.length; i++)
 		{
 			now[i] = eq[SLOTS[i]];
 		}
 		// between frames the real outfit is in place, see AfterScene
-		boolean same = java.util.Arrays.equals(now, released ? hidden : written);
-		boolean fromGame = released || newLook || !same;
-		released = false;
-		if (hidden == null || newLook || !same)
+		boolean same = java.util.Arrays.equals(now, w.released ? w.hidden : w.written);
+		boolean fromGame = w.released || w.newLook || !same;
+		w.released = false;
+		if (w.hidden == null || w.newLook || !same)
 		{
-			hidden = now; // new appearance from the game: remember it so it can be put back
+			w.hidden = now; // new appearance from the game: remember it so it can be put back
 		}
-		newLook = false;
+		w.newLook = false;
 		// by the appearance alone: the worn items can arrive a few frames before or after it
-		hood = wears(hidden, KitType.HEAD, MASORI_MASKS);
-		body = wears(hidden, KitType.TORSO, MASORI_BODIES);
-		legs = wears(hidden, KitType.LEGS, MASORI_CHAPS);
-		learnJaw(comp.isFemale(), fromGame);
-		boolean creature = comp.getTransformedNpcId() != -1; // as by a monkey greegree
-		if ((hood || body || legs) && (creature || !armourReady(comp.isFemale())))
+		w.hood = wears(w.hidden, KitType.HEAD, MASORI_MASKS);
+		w.body = wears(w.hidden, KitType.TORSO, MASORI_BODIES);
+		w.legs = wears(w.hidden, KitType.LEGS, MASORI_CHAPS);
+		if (w.me)
 		{
-			hood = body = legs = false; // leave everything to the game, also until all is downloaded
+			learnJaw(comp.isFemale(), fromGame);
 		}
-		int[] want = wanted(comp.isFemale());
+		boolean creature = comp.getTransformedNpcId() != -1; // as by a monkey greegree
+		if (w.any() && (creature || !armourReady(w, comp.isFemale())))
+		{
+			w.hood = w.body = w.legs = false; // leave everything to the game, also until all is downloaded
+		}
+		int[] real = eq.clone();
+		boolean late = !java.util.Arrays.equals(real, w.lastReal) && !downloaded(w, comp, creature);
+		if (late && w.last == null)
+		{
+			w.hood = w.body = w.legs = false; // the game shows the outfit when it has it
+		}
+		int[] want = wanted(w, comp.isFemale());
 		if (!java.util.Arrays.equals(want, now))
 		{
 			for (int i = 0; i < SLOTS.length; i++)
@@ -364,16 +495,212 @@ public class PernixTransmogPlugin extends Plugin
 				eq[SLOTS[i]] = want[i];
 			}
 		}
-		tell(comp, hood || body || legs);
-		written = want;
-		equipmentScreen.prepare(hood || body || legs);
-		if (hood || body || legs)
+		int[] worn = w.hidden;
+		if (late && w.last != null)
 		{
-			showArmour(p);
+			// the game would draw the outfit before this one, and all that is read from it would be wrong
+			w.fresh = real;
+			System.arraycopy(w.last, 0, eq, 0, eq.length);
+			worn = w.lastHidden;
+			w.hood = w.lastHood;
+			w.body = w.lastBody;
+			w.legs = w.lastLegs;
+		}
+		else if (w.any())
+		{
+			w.last = eq.clone();
+			w.lastReal = real;
+			w.lastHidden = w.hidden;
+			w.lastHood = w.hood;
+			w.lastBody = w.body;
+			w.lastLegs = w.legs;
 		}
 		else
 		{
-			removeArmour();
+			w.last = w.lastReal = null;
+		}
+		tell(w, comp, w.any());
+		w.written = want;
+		if (w.any())
+		{
+			showArmour(w, worn);
+		}
+		else
+		{
+			removeArmour(w);
+		}
+	}
+
+	/** The game cycle from which the next newcomer may be dressed. */
+	private int nextNew;
+	/** Newcomers whose clothes the game is still downloading, and since which game cycle; after a while they are shown anyway. */
+	private final Map<Player, Integer> waiting = new java.util.HashMap<>();
+	private static final int MOST_WAIT = 250;
+	/** At most this many others are shown in Pernix, as each costs a little of the frame rate. */
+	private static final int MOST_OTHERS = 60;
+
+	private void dressOthers(Player p)
+	{
+		PernixTransmogConfig.Who who = config.who();
+		if (who == PernixTransmogConfig.Who.ME || who == PernixTransmogConfig.Who.PARTY && !party.isInParty()
+			|| who == PernixTransmogConfig.Who.EVERYONE && fighting())
+		{
+			dropOthers();
+			return;
+		}
+		List<Player> found = new ArrayList<>();
+		Set<LocalPoint> taken = new HashSet<>();
+		taken.add(p.getLocalLocation());
+		WorldView top = client.getTopLevelWorldView(), mine = p.getWorldView();
+		find(top, p, who, taken, found);
+		if (mine != top)
+		{
+			find(mine, p, who, taken, found);
+		}
+		if (found.size() > others.size() || found.size() > MOST_OTHERS)
+		{
+			LocalPoint at = p.getLocalLocation();
+			// who is shown already stays, or people would change clothes all the time while walking through a crowd
+			found.sort(Comparator.<Player>comparingInt(o -> others.containsKey(o) ? 0 : 1)
+				.thenComparingInt(o -> at.distanceTo(o.getLocalLocation())));
+			found = found.subList(0, Math.min(found.size(), MOST_OTHERS));
+		}
+		Set<Player> keep = new HashSet<>(found);
+		for (Iterator<Wearer> i = others.values().iterator(); i.hasNext(); )
+		{
+			Wearer w = i.next();
+			if (!keep.contains(w.player))
+			{
+				i.remove();
+				drop(w);
+			}
+		}
+		waiting.keySet().retainAll(keep);
+		tiles.clear();
+		boolean busy = false;
+		for (Player o : found)
+		{
+			int now = client.getGameCycle();
+			if (!others.containsKey(o))
+			{
+				if (now < nextNew || busy)
+				{
+					continue; // one after another: the game must make a new model for each
+				}
+				int ready = TorsoController.prepare(client, shared, o.getPlayerComposition());
+				if (ready < 0 && now - waiting.computeIfAbsent(o, k -> now) < MOST_WAIT)
+				{
+					continue;
+				}
+				if (ready == 0)
+				{
+					busy = true;
+					continue;
+				}
+				waiting.remove(o);
+				nextNew = now + 1;
+			}
+			Wearer w = others.computeIfAbsent(o, k -> new Wearer(k, false));
+			if (w.covered)
+			{
+				removeArmour(w); // often only for a moment, while walking past
+			}
+			else
+			{
+				dress(w);
+				LocalPoint at = w.registered ? o.getLocalLocation() : null;
+				if (at != null && centred(at) && oneTile(o))
+				{
+					tiles.add(at);
+				}
+			}
+		}
+	}
+
+	/** Finds the others in Masori who may be shown in Pernix. On a shared tile the game draws only the first one. */
+	private void find(WorldView wv, Player p, PernixTransmogConfig.Who who, Set<LocalPoint> taken, List<Player> found)
+	{
+		if (wv == null)
+		{
+			return;
+		}
+		for (Player o : wv.players())
+		{
+			PlayerComposition comp = o == null || o == p ? null : o.getPlayerComposition();
+			LocalPoint at = comp == null ? null : o.getLocalLocation();
+			if (at == null)
+			{
+				continue;
+			}
+			Wearer w = others.get(o);
+			boolean covered = false;
+			if (centred(at))
+			{
+				Player first = askedBefore.get(at);
+				boolean stillThere = first != null && first != o && at.equals(first.getLocalLocation()) && first.getPlayerComposition() != null;
+				covered = stillThere || !taken.add(at);
+			}
+			if (w != null)
+			{
+				w.covered = covered;
+			}
+			else if (covered)
+			{
+				continue;
+			}
+			int[] eq = comp.getEquipmentIds();
+			boolean masori = w != null && !w.released && w.any() || worn(eq, KitType.HEAD, MASORI_MASKS)
+				|| worn(eq, KitType.TORSO, MASORI_BODIES) || worn(eq, KitType.LEGS, MASORI_CHAPS);
+			if (masori && (who == PernixTransmogConfig.Who.EVERYONE
+				|| o.getName() != null && party.getMemberByDisplayName(o.getName()) != null))
+			{
+				found.add(o);
+			}
+		}
+	}
+
+	private static boolean worn(int[] eq, KitType slot, Set<Integer> items)
+	{
+		return items.contains(eq[slot.getIndex()] - PlayerComposition.ITEM_OFFSET);
+	}
+
+	/** Where players fight each other it matters what someone really wears, so strangers keep their own look there. */
+	private boolean fighting()
+	{
+		return client.getVarbitValue(VarbitID.INSIDE_WILDERNESS) == 1 || client.getVarbitValue(VarbitID.PVP_AREA_CLIENT) == 1
+			|| WorldType.isPvpWorld(client.getWorldType());
+	}
+
+	private void dropOthers()
+	{
+		tiles.clear();
+		others.values().forEach(this::drop);
+		others.clear();
+		waiting.clear();
+	}
+
+	/** Gives someone their own look back, and keeps the armour for the next one. */
+	private void drop(Wearer w)
+	{
+		restoreParts(w);
+		removeArmour(w);
+		if (w.armour != null && spare.size() < MOST_OTHERS)
+		{
+			spare.add(w);
+		}
+	}
+
+	/** Uses the armour made for someone else. */
+	private static void take(Wearer w, Wearer from)
+	{
+		w.armour = from.armour;
+		w.copy = from.copy;
+		w.builtJaw = from.builtJaw;
+		w.builtFemale = from.builtFemale;
+		w.builtRanger = from.builtRanger;
+		if (w.armour != null)
+		{
+			w.armour.wornBy(w.player);
 		}
 	}
 
@@ -395,9 +722,6 @@ public class PernixTransmogPlugin extends Plugin
 	private java.util.concurrent.ScheduledFuture<?> jawSave;
 	@Inject
 	private java.util.concurrent.ScheduledExecutorService executor;
-	/** The chin and beard kit the armour was built with. */
-	private int builtJaw;
-	private boolean builtFemale;
 
 	private void learnJaw(boolean female, boolean fromGame)
 	{
@@ -410,8 +734,8 @@ public class PernixTransmogPlugin extends Plugin
 		}
 		for (int i = 0; i < SLOTS.length && fromGame; i++) // otherwise it may be the chin we put there
 		{
-			int kit = hidden[i] - PlayerComposition.KIT_OFFSET;
-			if (SLOTS[i] == KitType.JAW.getIndex() && kit >= 0 && hidden[i] < PlayerComposition.ITEM_OFFSET && kit != jaw)
+			int kit = me.hidden[i] - PlayerComposition.KIT_OFFSET;
+			if (SLOTS[i] == KitType.JAW.getIndex() && kit >= 0 && me.hidden[i] < PlayerComposition.ITEM_OFFSET && kit != jaw)
 			{
 				jaw = kit;
 				configManager.setRSProfileConfiguration(PernixTransmogConfig.GROUP, female ? "jawFemale" : "jawMale", kit);
@@ -425,7 +749,33 @@ public class PernixTransmogPlugin extends Plugin
 		}
 	}
 
-	private int[] bodyKits(boolean female)
+	/** Chin and beard kits of others, by name, for as long as the game runs. */
+	private final Map<String, Integer> jaws = new java.util.LinkedHashMap<String, Integer>(16, 0.75f, true)
+	{
+		@Override
+		protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest)
+		{
+			return size() > 2000;
+		}
+	};
+
+	/** The game does not say what is under a full helmet, so remember every chin that is seen. */
+	private void learnJaw(Player p)
+	{
+		PlayerComposition comp = p.getPlayerComposition();
+		int part = comp == null || p.getName() == null ? 0 : comp.getEquipmentIds()[KitType.JAW.getIndex()];
+		if (part >= PlayerComposition.KIT_OFFSET && part < PlayerComposition.ITEM_OFFSET)
+		{
+			jaws.put(p.getName() + comp.isFemale(), part - PlayerComposition.KIT_OFFSET);
+		}
+	}
+
+	private int jaw(Wearer w, boolean female)
+	{
+		return w.me ? jaw : jaws.getOrDefault(w.player.getName() + female, -1);
+	}
+
+	private static int[] bodyKits(boolean female, int jaw)
 	{
 		int[] kits = (female ? KitLoader.FEMALE_BODY : KitLoader.MALE_BODY).clone();
 		kits[1] = jaw >= 0 ? jaw : kits[1];
@@ -438,16 +788,16 @@ public class PernixTransmogPlugin extends Plugin
 	}
 
 	/** Values for the replaced slots: the default body under the armour, or the player's own where no Pernix is worn. */
-	private int[] wanted(boolean female)
+	private int[] wanted(Wearer p, boolean female)
 	{
-		int[] w = hidden.clone();
-		int[] kits = bodyKits(female);
+		int[] w = p.hidden.clone();
+		int[] kits = bodyKits(female, jaw(p, female));
 		for (int i = 0; i < SLOTS.length; i++)
 		{
 			int s = SLOTS[i], kit;
 			if (s == KitType.HEAD.getIndex() || s == KitType.HAIR.getIndex() || s == KitType.JAW.getIndex())
 			{
-				if (!hood)
+				if (!p.hood)
 				{
 					continue;
 				}
@@ -455,7 +805,7 @@ public class PernixTransmogPlugin extends Plugin
 			}
 			else if (s == KitType.LEGS.getIndex())
 			{
-				if (!legs)
+				if (!p.legs)
 				{
 					continue;
 				}
@@ -463,7 +813,7 @@ public class PernixTransmogPlugin extends Plugin
 			}
 			else
 			{
-				if (!body)
+				if (!p.body)
 				{
 					continue;
 				}
@@ -475,35 +825,96 @@ public class PernixTransmogPlugin extends Plugin
 	}
 
 	/** Makes the armour if needed. False while the game is still downloading parts of it; then it is tried again. */
-	private boolean armourReady(boolean female)
+	private boolean armourReady(Wearer w, boolean female)
 	{
-		if (builtJaw != jaw || builtFemale != female)
+		int chin = jaw(w, female);
+		boolean ranger = config.rangerColors();
+		if (w.armour != null && !fits(w, chin, female, ranger))
 		{
-			removeArmour();
-			armour = null; // the armour follows a body of this kind and with this chin, so make it again
-			builtJaw = jaw;
-			builtFemale = female;
-			buildFailed = false;
-			nextTry = 0;
-		}
-		if (armour == null && !buildFailed && client.getGameCycle() >= nextTry)
-		{
-			nextTry = client.getGameCycle() + RETRY;
-			armour = buildArmour(female);
-			if (armour != null)
+			removeArmour(w);
+			w.armour = null; // the armour follows a body of this kind and with this chin, so make it again
+			w.nextTry = 0;
+			if (w.me)
 			{
-				armour.screen = equipmentScreen;
-				playerCopy = new PlayerController(client, armour);
-				playerCopy.setRadius(60);
+				buildFailed = false;
 			}
 		}
-		return armour != null;
+		for (int i = 0; i < spare.size() && w.armour == null; i++)
+		{
+			if (fits(spare.get(i), chin, female, ranger) && !w.me)
+			{
+				take(w, spare.remove(i));
+			}
+		}
+		int now = client.getGameCycle();
+		if (w.armour == null && !buildFailed && now >= w.nextTry && (w.me || now >= nextOther))
+		{
+			w.nextTry = now + RETRY;
+			w.armour = buildArmour(female, chin, ranger, !w.me);
+			w.builtJaw = chin;
+			w.builtFemale = female;
+			w.builtRanger = ranger;
+			if (w.armour != null)
+			{
+				w.armour.wornBy(w.player);
+				w.armour.screen = w.me ? equipmentScreen : null;
+				w.armour.quick = !w.me;
+				w.copy = new PlayerController(client, w.armour, w.me);
+				w.copy.setRadius(60);
+				nextOther = now + 1;
+			}
+		}
+		return w.armour != null;
 	}
 
-	private void showArmour(Player p)
+	private static boolean fits(Wearer made, int chin, boolean female, boolean ranger)
 	{
-		armour.show(hood, body, legs, ownFace());
-		armour.realOutfit(SLOTS, hidden);
+		return made.builtJaw == chin && made.builtFemale == female && made.builtRanger == ranger;
+	}
+
+	/** Whether the outfit can be drawn: the game has all of it, or doesn't get it within some seconds. */
+	private boolean downloaded(Wearer w, PlayerComposition comp, boolean creature)
+	{
+		if (creature || !w.any() && w.last == null || w.last != null && w.builtFemale != comp.isFemale())
+		{
+			w.last = null;
+			w.heldSince = -1;
+			return true;
+		}
+		int[] real = comp.getEquipmentIds(), shown = real.clone();
+		int[] want = wanted(w, comp.isFemale());
+		for (int i = 0; i < SLOTS.length; i++)
+		{
+			shown[SLOTS[i]] = want[i];
+		}
+		if (TorsoController.downloaded(client, shared, comp.isFemale(), real, shown))
+		{
+			w.heldSince = -1;
+			return true;
+		}
+		int cycle = client.getGameCycle();
+		w.heldSince = w.heldSince < 0 ? cycle : w.heldSince;
+		return cycle - w.heldSince > MOST_WAIT;
+	}
+
+	/** Puts the real new outfit in place, if the one before it is still drawn. */
+	private static void letGo(Wearer w, int[] eq)
+	{
+		if (w.fresh != null && java.util.Arrays.equals(eq, w.last))
+		{
+			System.arraycopy(w.fresh, 0, eq, 0, eq.length);
+			w.released = true;
+		}
+		w.fresh = null;
+	}
+
+	private void showArmour(Wearer w, int[] worn)
+	{
+		Player p = w.player;
+		TorsoController armour = w.armour;
+		armour.show(w.hood, w.body, w.legs, ownFace());
+		armour.realOutfit(SLOTS, worn);
+		armour.purple = config.purpleItems();
 		LocalPoint lp = p.getLocalLocation();
 		int plane = p.getWorldView().getPlane();
 		armour.setLocation(lp, plane);
@@ -511,19 +922,62 @@ public class PernixTransmogPlugin extends Plugin
 		// and some stances and actions are drawn a little higher
 		armour.setZ(Perspective.getFootprintTileHeight(client, lp, plane, p.getFootprintSize()) - p.getAnimationHeightOffset());
 		armour.setOrientation(p.getCurrentOrientation());
-		playerCopy.setLocation(lp, plane);
-		playerCopy.setZ(armour.getZ());
-		playerCopy.setOrientation(armour.getOrientation());
-		armour.nearer = nearer(p);
-		if (!registered)
+		w.copy.setLocation(lp, plane);
+		w.copy.setZ(armour.getZ());
+		w.copy.setOrientation(armour.getOrientation());
+		armour.nearer = w.me ? nearer(p) : 0;
+		if (!w.registered)
 		{
 			client.registerRuneLiteObject(armour);
-			client.registerRuneLiteObject(playerCopy);
-			registered = true;
+			client.registerRuneLiteObject(w.copy);
+			w.registered = true;
+			w.armour.removed = false;
 		}
+		showEffects(w);
 	}
 
-	private TorsoController buildArmour(boolean female)
+	/** Draws teleports, spells and other effects on the player, which the game leaves out along with the player. */
+	private void showEffects(Wearer w)
+	{
+		for (EffectController e : w.effects)
+		{
+			e.present = false;
+		}
+		for (ActorSpotAnim a : w.player.getSpotAnims())
+		{
+			EffectController of = null;
+			for (EffectController e : w.effects)
+			{
+				of = e.effect == a ? e : of;
+			}
+			if (of == null)
+			{
+				of = new EffectController(a);
+				w.effects.add(of);
+				client.registerRuneLiteObject(of);
+			}
+			of.present = true;
+			of.setLocation(w.copy.getLocation(), w.copy.getLevel());
+			of.setZ(w.copy.getZ());
+			of.setOrientation(w.copy.getOrientation());
+		}
+		hideEffects(w, false);
+	}
+
+	private void hideEffects(Wearer w, boolean all)
+	{
+		w.effects.removeIf(e ->
+		{
+			if (all || !e.present)
+			{
+				client.removeRuneLiteObject(e);
+				return true;
+			}
+			return false;
+		});
+	}
+
+	private TorsoController buildArmour(boolean female, int chin, boolean ranger, boolean others)
 	{
 		// the ranger armour, with its bare hands hidden so the player's own gloves show
 		ModelData[] parts = new ModelData[RANGER_MODELS.length];
@@ -565,7 +1019,7 @@ public class PernixTransmogPlugin extends Plugin
 				glow[f] = PernixColors.glows(color) && !eyes[f];
 			}
 			lining[f] = i == ArmourRig.HOOD && PernixColors.lining(colors[f] & 0xFFFF);
-			colors[f] = (short) PernixColors.recolor(i, colors[f] & 0xFFFF,
+			colors[f] = ranger ? colors[f] : (short) PernixColors.recolor(i, colors[f] & 0xFFFF,
 				(mx[a] + mx[b] + mx[c]) / 3, (my[a] + my[b] + my[c]) / 3, (mz[a] + mz[b] + mz[c]) / 3);
 		}
 		merged = merged.cloneTransparencies(true);
@@ -581,7 +1035,7 @@ public class PernixTransmogPlugin extends Plugin
 		{
 			if (lining[f])
 			{
-				linedData.getFaceColors()[f] = (short) PernixColors.LINING;
+				linedData.getFaceColors()[f] = (short) (ranger ? PernixColors.RANGER_LINING : PernixColors.LINING);
 			}
 		}
 		Model linedModel = linedData.light(64, 850, -30, -50, -30);
@@ -590,7 +1044,7 @@ public class PernixTransmogPlugin extends Plugin
 		{
 			if (eyes[f])
 			{
-				armourModel.getFaceColors1()[f] = fadingModel.getFaceColors1()[f] = PernixColors.EYES;
+				armourModel.getFaceColors1()[f] = fadingModel.getFaceColors1()[f] = ranger ? PernixColors.RANGER_EYES : PernixColors.EYES;
 				c3[f] = -1; // one flat colour, without light and shadow
 			}
 			else if (glow[f])
@@ -618,7 +1072,7 @@ public class PernixTransmogPlugin extends Plugin
 
 		// an invisible default player body, rigged to the player skeleton, that the armour follows
 		// kits are hair, jaw, torso, arms, legs; remember which body part each body face belongs to
-		int[][] perKit = KitLoader.modelIdsPerKit(client, bodyKits(female));
+		int[][] perKit = KitLoader.modelIdsPerKit(client, bodyKits(female, chin));
 		if (perKit == null)
 		{
 			return null;
@@ -657,54 +1111,98 @@ public class PernixTransmogPlugin extends Plugin
 		}
 		int[] faceRegion = kitFaceRegion.stream().mapToInt(Integer::intValue).toArray();
 
-		TorsoController c = new TorsoController(client);
-		c.setup(armourModel, fadingModel, linedModel, piece, facePiece, mask, lining, body, faceRegion, kitOfFace.stream().mapToInt(Integer::intValue).toArray(), female, bodyKits(female)[1]);
+		TorsoController c = new TorsoController(client, shared, female);
+		c.setup(armourModel, fadingModel, linedModel, piece, facePiece, mask, lining, body, faceRegion, kitOfFace.stream().mapToInt(Integer::intValue).toArray(), female, bodyKits(female, chin)[1]);
+		c.ranger = ranger;
+		c.solid(others ? solidModel(kit, armourModel) : null);
 		c.setRadius(60);
 		return c;
 	}
 
-	/** Trying again would not help. */
-	private boolean buildFailed;
-	/** Game cycles (of 20 ms) between two tries, and the cycle of the next one. */
-	private static final int RETRY = 10;
-	private int nextTry;
-
-	private void removeArmour()
+	/**
+	 * A model without see-through faces that has room for the armour, or null. The renderer sorts all faces of a
+	 * model with see-through ones by hand, which in a crowd costs most of the frame rate.
+	 */
+	private Model solidModel(List<ModelData> parts, Model armour)
 	{
-		if (armour != null)
+		List<ModelData> plain = new ArrayList<>(), room = new ArrayList<>();
+		int faces = 0;
+		for (ModelData part : parts)
 		{
-			armour.restoreColors();
+			if (part.getFaceTransparencies() == null && part.getFaceTextures() == null)
+			{
+				plain.add(part);
+				faces += part.getFaceCount();
+			}
 		}
-		if (registered && armour != null)
+		for (int i = 0; i < MOST_COPIES && !plain.isEmpty(); i++)
 		{
-			client.removeRuneLiteObject(armour);
-			client.removeRuneLiteObject(playerCopy);
+			for (ModelData part : plain)
+			{
+				// moved aside each time, or the points would be joined with those of the last time
+				room.add(part.shallowCopy().cloneVertices().translate(0, 1000 * i, 0));
+			}
+			if ((i + 1) * faces >= armour.getFaceCount())
+			{
+				Model m = client.mergeModels(room.toArray(new ModelData[0])).light();
+				if (m.getFaceTransparencies() != null || m.getFaceTextures() != null || m.getFaceBias() != null)
+				{
+					return null;
+				}
+				if (m.getFaceCount() >= armour.getFaceCount() && m.getVerticesCount() >= armour.getVerticesCount())
+				{
+					return m;
+				}
+			}
 		}
-		registered = false;
+		return null;
 	}
 
-	private void restoreParts()
+	private static final int MOST_COPIES = 12;
+
+	/** Trying again would not help. */
+	private boolean buildFailed;
+	/** Game cycles (of 20 ms) between two tries. */
+	private static final int RETRY = 10;
+	/** The cycle in which armour for another player may be made; one at a time, so a crowd does not stop the game. */
+	private int nextOther;
+
+	private void removeArmour(Wearer w)
 	{
-		Player p = client.getLocalPlayer();
-		if (hidden == null || p == null || p.getPlayerComposition() == null)
+		shared.restoreColors();
+		if (w.registered && w.armour != null)
+		{
+			client.removeRuneLiteObject(w.armour);
+			client.removeRuneLiteObject(w.copy);
+			hideEffects(w, true);
+			w.armour.removed = true;
+		}
+		w.registered = false;
+	}
+
+	private static void restoreParts(Wearer w)
+	{
+		PlayerComposition comp = w.player.getPlayerComposition();
+		if (w.hidden == null || comp == null)
 		{
 			return;
 		}
-		int[] eq = p.getPlayerComposition().getEquipmentIds();
-		boolean ours = written != null;
+		int[] eq = comp.getEquipmentIds();
+		letGo(w, eq);
+		boolean ours = w.written != null;
 		for (int i = 0; i < SLOTS.length && ours; i++)
 		{
-			ours = eq[SLOTS[i]] == written[i];
+			ours = eq[SLOTS[i]] == w.written[i];
 		}
 		if (ours)
 		{
 			for (int i = 0; i < SLOTS.length; i++)
 			{
-				eq[SLOTS[i]] = hidden[i];
+				eq[SLOTS[i]] = w.hidden[i];
 			}
 		}
-		tell(p.getPlayerComposition(), false);
-		hidden = null;
-		released = false;
+		tell(w, comp, false);
+		w.hidden = null;
+		w.released = false;
 	}
 }

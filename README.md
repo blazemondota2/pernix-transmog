@@ -1,4 +1,4 @@
-# Pernix Transmog
+# Pernixify
 
 Shows your Masori armour as the Zarosian ranger's armour, the Pernix look. It is only visual, and only you can see it.
 
@@ -46,19 +46,24 @@ Shows your Masori armour as the Zarosian ranger's armour, the Pernix look. It is
 - Works with male and female characters.
 - Attack animations work properly.
 - Your own weapon, cape, amulet, gloves and boots still show.
-- Item names and icons stay Masori.
+- Your Masori mask, body and chaps get Pernix icons and names. The icons are generated from the Spiritual ranger's armour in the game; no external PNGs or images were added. You can turn this off.
+- Can also show Pernix on your party or on everyone who wears Masori (at most 60 others, to keep your frame rate up).
 
 ## Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| Face under the cowl | Pernix mask | Show the Pernix mask, or your own character's face |
+| Show Pernix on | Only me | Only you, your RuneLite party, or everyone who wears Masori. Where players can attack each other, "Everyone" only changes you |
+| Head | Pernix mask | Show the Pernix mask, or your own character's face and beard |
+| Pernix icons and names | On | Pernix icons and names for your Masori mask, body and chaps |
+| Original ranger colours | Off | The colours of the Spiritual ranger instead of those of Pernix |
+| Purple necklace and quiver | Off | Your necklace of anguish or rupture and Dizana's quiver in purple |
 
 ## What it doesn't do
 
 - It doesn't change stats, menus, clicks or anything else about how the game plays.
 - It doesn't send anything to the game server or the internet.
-- It doesn't change other players or NPCs. If someone stands on your exact tile they are hidden behind you, as the game does itself.
+- It doesn't change NPCs, and other players only if you choose so in the settings; they don't see it. If someone stands on your exact tile they are hidden behind you, as the game does itself.
 
 Turn the plugin off and your Masori looks normal again.
 

@@ -28,11 +28,74 @@ public interface PernixTransmogConfig extends Config
 		}
 	}
 
+	enum Who
+	{
+		ME("Only me"),
+		PARTY("My party"),
+		EVERYONE("Everyone");
+
+		private final String name;
+
+		Who(String name)
+		{
+			this.name = name;
+		}
+
+		@Override
+		public String toString()
+		{
+			return name;
+		}
+	}
+
+	@ConfigItem(
+		keyName = "who",
+		name = "Show Pernix on",
+		description = "",
+		position = 0
+	)
+	default Who who()
+	{
+		return Who.ME;
+	}
+
+	@ConfigItem(
+		keyName = "pernixItems",
+		name = "Pernix icons and names",
+		description = "",
+		position = 2
+	)
+	default boolean pernixItems()
+	{
+		return true;
+	}
+
+	@ConfigItem(
+		keyName = "rangerColors",
+		name = "Original ranger colours",
+		description = "Show the armour in the colours of the Zarosian spiritual ranger instead of those of Pernix.",
+		position = 3
+	)
+	default boolean rangerColors()
+	{
+		return false;
+	}
+
+	@ConfigItem(
+		keyName = "purpleItems",
+		name = "Purple necklace and quiver",
+		description = "Show your necklace of anguish or rupture and Dizana's quiver in purple.",
+		position = 4
+	)
+	default boolean purpleItems()
+	{
+		return false;
+	}
+
 	@ConfigItem(
 		keyName = "cowlFace",
-		name = "Face under the cowl",
-		description = "Show the Pernix mask, or your own character's face and beard, inside the hood."
-			+ "<br>Your beard is learned the first time you are seen without a full helmet.",
+		name = "Head",
+		description = "",
 		position = 1
 	)
 	default CowlFace cowlFace()

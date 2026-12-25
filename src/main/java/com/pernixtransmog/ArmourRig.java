@@ -320,6 +320,27 @@ final class ArmourRig
 		return female ? FemaleFit.ARM_DOWN : 0;
 	}
 
+	/** Where the shoulder begins, sideways, where it is all arm, and its lower end. */
+	private static final float SHOULDER = 16, ARM = 30, ARMPIT = -125;
+
+	/** How much each armour point counts as arm, from 0 to 1: more and more over the shoulder, so that there is no edge. */
+	float[] onArms()
+	{
+		float[] out = new float[parts.length];
+		for (int v = 0; v < out.length; v++)
+		{
+			float arm = 0;
+			for (int k = 0; k < parts[v].length; k++)
+			{
+				arm += parts[v][k] >= B_UPPER_ARM && parts[v][k] < B_THIGH ? weights[v][k] : 0;
+			}
+			// the plates move with the chest, but the game counts the whole shoulder as arm
+			boolean on = arm > 0.5f || piece[v] == CHEST && trueY[v] < ARMPIT;
+			out[v] = on ? Math.max(0, Math.min(1, (Math.abs(trueX[v]) - SHOULDER) / (ARM - SHOULDER))) : 0;
+		}
+		return out;
+	}
+
 	/** Armour points at rest, in the shape for this body. */
 	float[][] rest()
 	{

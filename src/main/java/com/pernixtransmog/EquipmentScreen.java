@@ -36,6 +36,9 @@ class EquipmentScreen extends Overlay
 	/** A character may reach this far outside its own area. */
 	private static final int ROOM = 160;
 	private BufferedImage image;
+	/** How much nearer arms, weapons and quivers are drawn from this side. */
+	private float lead;
+	/** How near we are in each dot. */
 	private float[] depth;
 
 	/** A copy of a model, because the game reuses its models. */
@@ -44,8 +47,11 @@ class EquipmentScreen extends Overlay
 		int faces;
 		float[] x = {}, y = {}, z = {};
 		int[][] corner = new int[3][], color = new int[3][];
-		byte[] clear;
+		byte[] clear, layer;
 		short[] texture;
+		/** How much nearer each point of the armour or each face of the player is drawn, and which faces are on the head. */
+		byte[] steps;
+		boolean[] head;
 
 		void copy(Model m)
 		{
@@ -61,7 +67,13 @@ class EquipmentScreen extends Overlay
 			corner = new int[][]{part(m.getFaceIndices1()), part(m.getFaceIndices2()), part(m.getFaceIndices3())};
 			color = new int[][]{part(m.getFaceColors1()), part(m.getFaceColors2()), part(m.getFaceColors3())};
 			clear = m.getFaceTransparencies() == null ? null : m.getFaceTransparencies().clone();
+			layer = m.getFaceRenderPriorities() == null ? null : m.getFaceRenderPriorities().clone();
 			texture = m.getFaceTextures() == null ? null : m.getFaceTextures().clone();
+		}
+
+		int alpha(int f)
+		{
+			return clear == null ? 255 : 255 - (clear[f] & 0xFF);
 		}
 
 		private int[] part(int[] a)
@@ -128,14 +140,17 @@ class EquipmentScreen extends Overlay
 		return client.getGameCycle() - cycle < 50 && armour.faces > 0 && player.faces > 0;
 	}
 
-	/** Keeps what was just drawn in the world. */
-	void keep(Model m, boolean isArmour)
+	/** Keeps what was just drawn in the world: the armour, with how much nearer its points are drawn, or the player wearing it. */
+	void keep(Model m, byte[] steps, TorsoController wornBy)
 	{
 		if (m == null || character() == null)
 		{
 			return;
 		}
-		(isArmour ? armour : player).copy(m);
+		Mesh mesh = steps == null ? player : armour;
+		mesh.copy(m);
+		mesh.steps = wornBy == null ? steps : wornBy.faceSteps(m);
+		mesh.head = wornBy == null ? null : wornBy.headFaces(m);
 		cycle = client.getGameCycle();
 	}
 
@@ -205,27 +220,48 @@ class EquipmentScreen extends Overlay
 				t = y * cx - z * sx;
 				z = y * sx + z * cx;
 				y = t;
-				at[k][v] = z < 50 ? null : new float[]{width / 2f + x * ZOOM * FINE / z, height / 2f + y * ZOOM * FINE / z, 1 / z};
+				at[k][v] = z < 50 ? null : new float[]{width / 2f + x * ZOOM * FINE / z, height / 2f + y * ZOOM * FINE / z, z};
+			}
+		}
+		lead = TorsoController.lead(-cy);
+		float front = Float.MAX_VALUE;
+		for (int f = 0; f < player.faces; f++)
+		{
+			for (int c = 0; c < 3 && player.head[f] && player.layer[f] > 5 && player.color[2][f] != -2; c++)
+			{
+				float[] p = at[0][player.corner[c][f]];
+				front = p == null ? front : Math.min(front, p[2]);
 			}
 		}
 		for (int pass = 0; pass < 2; pass++) // see-through faces last, over the solid ones
 		{
-			for (int k = 0; k < 2; k++)
+			for (int k = 1; k >= 0; k--)
 			{
 				Mesh m = both[k];
 				for (int f = 0; f < m.faces; f++)
 				{
-					int alpha = m.clear == null ? 255 : 255 - (m.clear[f] & 0xFF);
+					int alpha = m.alpha(f);
 					if (m.color[2][f] != -2 && (alpha < 255) == (pass == 1) && alpha > 1)
 					{
-						face(pixels, width, height, m, f, at[k], alpha);
+						face(pixels, width, height, m, f, at[k], alpha, front);
 					}
 				}
 			}
 		}
 	}
 
-	private void face(int[] pixels, int width, int height, Mesh m, int f, float[][] at, int alpha)
+	/** How near a corner of a face is drawn, as in the world, see {@link TorsoController#layersNearer}. */
+	private float near(Mesh m, int f, int v, float far, float front)
+	{
+		if (m == armour)
+		{
+			return 1 / (far - m.steps[v] * lead / TorsoController.ARMS);
+		}
+		int layer = m.layer == null ? 0 : m.layer[f];
+		return 1 / (m.head[f] ? TorsoController.flat(far, front, layer) : far - m.steps[f] - (layer >= 10 ? lead : 0));
+	}
+
+	private void face(int[] pixels, int width, int height, Mesh m, int f, float[][] at, int alpha, float front)
 	{
 		float[] a = at[m.corner[0][f]], b = at[m.corner[1][f]], c = at[m.corner[2][f]];
 		if (a == null || b == null || c == null)
@@ -237,6 +273,7 @@ class EquipmentScreen extends Overlay
 		{
 			return;
 		}
+		float n1 = near(m, f, m.corner[0][f], a[2], front), n2 = near(m, f, m.corner[1][f], b[2], front), n3 = near(m, f, m.corner[2][f], c[2], front);
 		int c1 = m.color[0][f], c2 = m.color[1][f], c3 = m.color[2][f];
 		if (c3 == -1)
 		{
@@ -264,7 +301,7 @@ class EquipmentScreen extends Overlay
 				{
 					continue;
 				}
-				float near = u * a[2] + v * b[2] + w * c[2];
+				float near = u * n1 + v * n2 + w * n3;
 				int i = py * width + px;
 				if (near < depth[i])
 				{
@@ -322,12 +359,18 @@ class EquipmentScreen extends Overlay
 			palette = new int[65536];
 			for (int i = 0; i < palette.length; i++)
 			{
-				double h = (i >> 10 & 63) / 64.0 + 0.0078125, s = (i >> 7 & 7) / 8.0 + 0.0625, l = (i & 127) / 128.0;
-				double q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
-				palette[i] = level(p, q, h + 1 / 3.0, bright) << 16 | level(p, q, h, bright) << 8 | level(p, q, h - 1 / 3.0, bright);
+				palette[i] = rgb(i, bright);
 			}
 		}
 		return palette[hsl & 0xFFFF];
+	}
+
+	/** The colour on screen of one of the game's colours, at the given brightness setting. */
+	static int rgb(int hsl, double bright)
+	{
+		double h = (hsl >> 10 & 63) / 64.0 + 0.0078125, s = (hsl >> 7 & 7) / 8.0 + 0.0625, l = (hsl & 127) / 128.0;
+		double q = l < 0.5 ? l * (1 + s) : l + s - l * s, p = 2 * l - q;
+		return level(p, q, h + 1 / 3.0, bright) << 16 | level(p, q, h, bright) << 8 | level(p, q, h - 1 / 3.0, bright);
 	}
 
 	private static int level(double p, double q, double t, double bright)

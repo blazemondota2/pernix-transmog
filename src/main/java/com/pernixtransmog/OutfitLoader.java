@@ -24,7 +24,7 @@ final class OutfitLoader
 		@Override
 		protected boolean removeEldestEntry(Map.Entry<Integer, List<ModelData>> eldest)
 		{
-			return size() > 64;
+			return size() > 400;
 		}
 	};
 
@@ -48,6 +48,22 @@ final class OutfitLoader
 			parts.addAll(part);
 		}
 		return parts.isEmpty() ? null : client.mergeModels(parts.toArray(new ModelData[0])).light();
+	}
+
+	/**
+	 * Reads the next part that is not known yet: 1 if all of them are, 0 if there may be more to do, and -1 if one can't
+	 * be read or is still being downloaded.
+	 */
+	int next(int[] outfit)
+	{
+		for (int v : outfit)
+		{
+			if (!known.containsKey(v))
+			{
+				return part(v) == null ? -1 : 0;
+			}
+		}
+		return 1;
 	}
 
 	/** How many faces the part in each slot has, or null if one can't be read or is still being downloaded. */

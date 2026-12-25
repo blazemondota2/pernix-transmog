@@ -20,6 +20,8 @@ final class PernixColors
 
 	/** The eyes: a bright purple that is the same from every side. */
 	static final int EYES = pack(49, 7, 72);
+	/** The ranger's own eyes, and a lining to go with its own cloth. */
+	static final int RANGER_EYES = pack(49, 7, 68), RANGER_LINING = pack(46, 2, 26);
 
 	/** Whether this is one of the hood's faces that light up: the eyes, or the glow around them. */
 	static boolean glows(int color)
@@ -99,15 +101,78 @@ final class PernixColors
 	}
 
 	/** The dark cloth, keeping the light and shadow of an already lit colour of the default trousers (2 to 22). */
-	static int trouserCloth(int lit)
+	static int trouserCloth(int lit, boolean ranger)
 	{
+		if (ranger)
+		{
+			return pack(46, 2, Math.min(40, 20 + (lit & 127) * 7 / 10));
+		}
 		return pack(56, 0, Math.min(30, 14 + (lit & 127) * 7 / 10));
 	}
 
 	/** The same for the default skin, which is much lighter. */
-	static int skinCloth(int lit)
+	static int skinCloth(int lit, boolean ranger)
 	{
+		if (ranger)
+		{
+			return pack(46, 2, Math.min(38, 16 + (lit & 127) / 5));
+		}
 		return pack(56, 0, Math.min(28, 10 + (lit & 127) / 5));
+	}
+
+	/** What a face of the quiver is made of. Wood, brown leather and steel stay as they are, so they are {@link #OTHER}. */
+	static final byte OTHER = 0, LEATHER = 1, SUN = 2, GOLD = 3, FEATHER = 4;
+
+	/** The material of a face of the quiver, or of the max cape with it, from the colour it has before it is lit. */
+	static byte quiverMaterial(int color, boolean emblem)
+	{
+		int hue = color >> 10 & 63, sat = color >> 7 & 7, light = color & 127;
+		switch (hue << 3 | sat)
+		{
+			case 62 << 3 | 4:
+				return LEATHER;
+			case 4:
+				return light >= 68 ? SUN : OTHER; // darker is the red of the cape
+			case 6 << 3 | 7:
+				return emblem && light < 80 ? OTHER : GOLD; // the emblem of the cape has the same gold, the middle of the sun a lighter one
+			case 6 << 3 | 6:
+				return light == 57 || light == 59 || light == 74 ? FEATHER : GOLD;
+			case 6 << 3 | 5:
+				return light == 72 ? FEATHER : light == 49 ? GOLD : OTHER;
+			default:
+				return OTHER;
+		}
+	}
+
+	/** A quiver to go with the armour: leather in its purple, sun and feathers in a lighter purple, gold as light trim. */
+	static int quiver(byte material, int lit)
+	{
+		int light = lit & 127;
+		switch (material)
+		{
+			case LEATHER:
+				return pack(48, 3, Math.min(34, 4 + light));
+			case SUN:
+				return pack(49, 4, Math.min(50, 10 + light));
+			case FEATHER:
+				return pack(49, 4, Math.min(46, 6 + light * 3 / 4));
+			case GOLD:
+				return pack(10, 0, 6 + light * 7 / 10);
+			default:
+				return lit;
+		}
+	}
+
+	/** The gems of the necklace in the same purple, a shade brighter; gold and leather as the armour's silver; silver stays. */
+	static int necklace(int lit)
+	{
+		int sat = lit >> 7 & 7, light = lit & 127;
+		if (sat >= 4)
+		{
+			return pack(49, 4, Math.min(63, 12 + light));
+		}
+		boolean warm = sat >= 2 && (lit >> 10 & 63) <= 12;
+		return warm ? pack(46, 1, Math.min(110, light + 8)) : lit;
 	}
 
 	private static int ramp(int v, int from, int to, int a, int b)
@@ -119,4 +184,15 @@ final class PernixColors
 	{
 		return hue << 10 | sat << 7 | light;
 	}
+
+	/** The colour of the see-through face in the cowl with the dark inside of the cowl behind it. */
+	static int solid(int color, int clear)
+	{
+		// colours are mixed after the screen's brightness is applied, which is not in proportion to the light
+		double seen = (Math.pow((color & 127) / 128.0, SCREEN) * (255 - clear) + Math.pow(INSIDE / 128.0, SCREEN) * clear) / 255;
+		return color & ~127 | Math.max(2, (int) Math.round(Math.pow(seen, 1 / SCREEN) * 128));
+	}
+
+	private static final double SCREEN = 0.7;
+	private static final double INSIDE = 2;
 }
