@@ -2,9 +2,11 @@ package com.pernixtransmog;
 
 import net.runelite.api.Client;
 import net.runelite.api.Model;
+import net.runelite.api.Perspective;
 import net.runelite.api.Player;
 import net.runelite.api.RuneLiteObjectController;
 import net.runelite.api.WorldView;
+import net.runelite.api.coords.LocalPoint;
 
 /** Draws a player in place of the game's own drawing, without the default body under the armour. */
 class PlayerController extends RuneLiteObjectController
@@ -21,6 +23,28 @@ class PlayerController extends RuneLiteObjectController
 		this.client = client;
 		this.armour = armour;
 		this.me = me;
+	}
+
+	/** Puts one of our objects where the player stands and facing the same way. */
+	static void follow(Client client, RuneLiteObjectController object, Player p)
+	{
+		LocalPoint at = p.getLocalLocation();
+		int plane = p.getWorldView().getPlane();
+		object.setLocation(at, plane);
+		// like the game: on a slope a character stands on the highest ground under its feet
+		// and some stances and actions are drawn a little higher
+		object.setZ(Perspective.getFootprintTileHeight(client, at, plane, p.getFootprintSize()) - p.getAnimationHeightOffset());
+		object.setOrientation(p.getCurrentOrientation());
+	}
+
+	/** Called right before the game reads where we are: with unlocked FPS it moves everyone after BeforeRender, in every frame. */
+	@Override
+	public void tick(int ticks)
+	{
+		if (armour.player() != null)
+		{
+			follow(client, this, armour.player());
+		}
 	}
 
 	@Override
@@ -44,6 +68,10 @@ class PlayerController extends RuneLiteObjectController
 		}
 		m = armour.toCamera(m);
 		armour.layersNearer(m);
+		if (armour.below != null)
+		{
+			armour.below.keep(m, false, this);
+		}
 		return m;
 	}
 

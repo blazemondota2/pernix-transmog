@@ -47,6 +47,8 @@ class Wearer
 	int[] fresh;
 	/** The game cycle since when that is so, or -1. */
 	int heldSince = -1;
+	/** Until which game cycle the real clothes are shown, as the armour could not be. */
+	int restUntil = -1;
 
 	boolean any()
 	{

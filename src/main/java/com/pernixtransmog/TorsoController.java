@@ -219,6 +219,10 @@ class TorsoController extends RuneLiteObjectController
 		return 1;
 	}
 
+	/** Whether the body under the armour is not in the model the game shows, so the armour would be drawn over the real clothes. */
+	boolean lost;
+	private boolean headMissing;
+
 	Player player()
 	{
 		return player;
@@ -232,6 +236,7 @@ class TorsoController extends RuneLiteObjectController
 			player = p;
 			forget();
 			bodyFaces = null; // look for the body again, and measure everything
+			lost = held = false;
 			ownKey = null;
 		}
 	}
@@ -602,18 +607,228 @@ class TorsoController extends RuneLiteObjectController
 		actionId = p.getAnimation();
 		pose = sync(pose, p.getPoseAnimation(), poseId, p.getPoseAnimationFrame());
 		poseId = p.getPoseAnimation();
+		findHeld(p);
 		return posed(body, p);
+	}
+
+	/** Whether the player's action waits: the game names one at once, but may hold it back until a hit arrives. It does not tell. */
+	private boolean held;
+
+	/** Sees by the body the game shows whether the action has started. It waits in its first frame, so only that one is looked at. */
+	private void findHeld(Player p)
+	{
+		if (action == null || p.getAnimationFrame() != 0)
+		{
+			held = false;
+			return;
+		}
+		boolean before = held;
+		Model real = p.getModel();
+		if (real != null && bodyFaces != null && bodyFacesCount == real.getFaceCount()
+			&& java.util.Arrays.equals(p.getPlayerComposition().getEquipmentIds(), bodyFacesOutfit))
+		{
+			int[][] r = {real.getFaceIndices1(), real.getFaceIndices2(), real.getFaceIndices3()};
+			int points = real.getVerticesCount();
+			float[][] at = points(real).clone();
+			for (int i = 0; i < 3; i++)
+			{
+				at[i] = java.util.Arrays.copyOf(at[i], points); // posing uses the same model again
+			}
+			float now = apart(posed(body, p), at, r);
+			if (now > 0.1f)
+			{
+				held = !held;
+				float then = Float.MAX_VALUE;
+				int since = 0;
+				// a start that looks like the stance is seen a moment late, so see how far it is
+				for (int i = 0; i < (before && smoothed ? 8 : 1); i++)
+				{
+					if (before)
+					{
+						actionTime.at(i);
+					}
+					float off = apart(posed(body, p), at, r);
+					if (off < then)
+					{
+						then = off;
+						since = i;
+					}
+				}
+				if (before)
+				{
+					actionTime.at(since);
+				}
+				if (then > now / 2)
+				{
+					held = before;
+				}
+			}
+		}
+		if (held)
+		{
+			actionTime.at(0);
+		}
+	}
+
+	/** How far the body's points are from those the game shows, at most. */
+	private float apart(Model posed, float[][] at, int[][] r)
+	{
+		int[][] b = {body.getFaceIndices1(), body.getFaceIndices2(), body.getFaceIndices3()};
+		float[][] ours = points(posed);
+		float most = 0;
+		for (int f = 0; f < bodyFaces.length; f++)
+		{
+			for (int c = 0; c < 3 && bodyFaces[f] >= 0; c++)
+			{
+				for (int i = 0; i < 3; i++)
+				{
+					most = Math.max(most, Math.abs(ours[i][b[c][f]] - at[i][r[c][bodyFaces[f]]]));
+				}
+			}
+		}
+		return most;
 	}
 
 	/** A model in the player's current pose, see {@link #poseBody}. */
 	private Model posed(Model m, Player p)
 	{
-		if (action != null)
+		// like the game: the idle stance is not mixed into an action, only walking and running are
+		Animation first = action == null || held ? null : action.getAnimation();
+		Animation second = pose == null || first != null && poseId == p.getIdlePoseAnimation() ? null : pose.getAnimation();
+		if (first == null && second == null)
 		{
-			// like the game: the idle stance is not mixed into an action, only walking and running are
-			return poseId == p.getIdlePoseAnimation() || pose == null ? action.animate(m) : action.animate(m, pose);
+			return m;
 		}
-		return pose != null ? pose.animate(m) : m;
+		return client.applyTransformations(m, first, first == null ? 0 : frame(first, action.getFrame(), passed(actionTime), SMOOTH),
+			second, second == null ? 0 : frame(second, pose.getFrame(), passed(poseTime), SMOOTH | LOOP));
+	}
+
+	/** Set in the number of a frame, these ask the game for the pose between it and the next, as it does with animation smoothing. */
+	private static final int SMOOTH = 0x80000000, LOOP = 0x40000000;
+
+	private int passed(FrameTime t)
+	{
+		return smoothed ? t.passed - t.passed % every : 0;
+	}
+
+	private int frame(Animation a, int frame, int passed, int how)
+	{
+		return smoothed && !a.isMayaAnim() ? how | passed << 16 | frame : frame;
+	}
+
+	/** With animation smoothing, in every how many game cycles the pose changes; working it out takes time. */
+	int every = 1;
+	/** Whether the game smooths what the player does now. */
+	private boolean smoothed;
+	private final FrameTime actionTime = new FrameTime(false), poseTime = new FrameTime(true);
+
+	/** For how many game cycles a frame of an animation has been shown; the game does not tell. */
+	private static class FrameTime
+	{
+		/** Another pose goes on where the last one was; an action starts anew. */
+		private final boolean goesOn;
+		private int id = -2, frame, count, passed, looked = -10;
+		/** Of the animation: how long each frame lasts (null if it has none), and how many frames it goes back at its end. */
+		private int[] lengths;
+		private int back;
+		/** Whether the count is known: a frame was seen to start. */
+		private boolean sure;
+
+		FrameTime(boolean goesOn)
+		{
+			this.goesOn = goesOn;
+		}
+
+		void look(Client client, int nowId, int nowFrame)
+		{
+			int cycle = client.getGameCycle(), went = cycle - looked;
+			looked = cycle;
+			boolean same = nowId == id;
+			if (went == 0 && same && nowFrame == frame)
+			{
+				return;
+			}
+			if (!same)
+			{
+				Animation a = nowId == -1 ? null : client.loadAnimation(nowId);
+				lengths = a == null || a.isMayaAnim() ? null : a.getFrameLengths();
+				back = a == null ? 0 : a.getFrameStep();
+			}
+			int was = frame;
+			boolean known = went <= 1 && (same || goesOn && sure) && step(went) && frame == nowFrame;
+			sure = known ? sure || was != nowFrame : same && nowFrame != was && went <= 1;
+			if (!known && (!same || nowFrame != was))
+			{
+				count = 1;
+			}
+			id = nowId;
+			frame = nowFrame;
+			passed = lengths == null || frame < 0 || frame >= lengths.length ? 0 : Math.max(0, Math.min(count, lengths[frame]) - 1);
+		}
+
+		/** Its frame has been shown for so many game cycles; none if it has not started, and then it counts from the next one at the earliest. */
+		void at(int cycles)
+		{
+			passed = cycles;
+			count = cycles == 0 ? 0 : cycles + 1;
+		}
+
+		/** Goes on like the game does. */
+		private boolean step(int cycles)
+		{
+			if (lengths == null || frame < 0)
+			{
+				return false;
+			}
+			if (frame >= lengths.length)
+			{
+				frame = count = 0; // the last pose had more frames
+			}
+			count += cycles;
+			for (int i = 0; i < 1000 && count > lengths[frame]; i++)
+			{
+				count -= lengths[frame++];
+				if (frame >= lengths.length)
+				{
+					frame -= back;
+					if (back <= 0 || frame < 0)
+					{
+						frame = 0;
+						count = goesOn ? 0 : count; // the start of a pose takes one cycle longer
+					}
+				}
+			}
+			return true;
+		}
+	}
+
+	/** To be called at the end of every game cycle, to see when a frame starts. */
+	void watchFrames()
+	{
+		Player p = player;
+		if (p != null)
+		{
+			actionTime.look(client, p.getAnimation(), p.getAnimationFrame());
+			poseTime.look(client, p.getPoseAnimation(), p.getPoseAnimationFrame());
+		}
+	}
+
+	/** Finds out whether the game smooths the player's animation now, and how far it is into the frame. */
+	private void readSmoothing(Player p)
+	{
+		java.util.function.IntPredicate filter = client.getAnimationInterpolationFilter();
+		// like the game: during an action that one decides for both
+		smoothed = filter != null && filter.test(p.getAnimation() != -1 ? p.getAnimation() : p.getPoseAnimation());
+		if (smoothed)
+		{
+			watchFrames();
+		}
+	}
+
+	/** Whether we know exactly which pose the game shows. */
+	private boolean sureOfPose(Player p)
+	{
+		return !smoothed || (p.getAnimation() != -1 && !held ? actionTime.sure : poseTime.sure);
 	}
 
 	/** Body points in the player's current pose, as x, y and z arrays. */
@@ -638,10 +853,25 @@ class TorsoController extends RuneLiteObjectController
 			pts = at;
 			return null;
 		}
+		seeGlow(real);
 		int[] outfit = p.getPlayerComposition().getEquipmentIds();
 		if (bodyFaces == null || bodyFacesCount != real.getFaceCount() || !java.util.Arrays.equals(outfit, bodyFacesOutfit))
 		{
 			bodyFaces = findBodyFaces(real);
+			if (bodyFaces == null || headMissing)
+			{
+				// the game keeps finished models by outfit. If it made this one while the real clothes were in place, between
+				// frames, it goes on showing those; so let it make the model again
+				tell(p.getPlayerComposition());
+				readRealPose(p);
+				Model again = p.getModel();
+				if (again != null)
+				{
+					real = again;
+					bodyFaces = findBodyFaces(real);
+				}
+			}
+			lost = bodyFaces == null;
 			forearmSkin = findForearmSkin(real, outfit[net.runelite.api.kit.KitType.HANDS.getIndex()]);
 			bodyFacesOutfit = outfit.clone();
 			bodyFacesCount = real.getFaceCount();
@@ -702,7 +932,7 @@ class TorsoController extends RuneLiteObjectController
 	{
 		int[] eq = p.getPlayerComposition().getEquipmentIds();
 		int parts = realParts == null ? 0 : realParts.length;
-		int[] k = java.util.Arrays.copyOf(eq, eq.length + parts + 6);
+		int[] k = java.util.Arrays.copyOf(eq, eq.length + parts + 10);
 		if (parts > 0)
 		{
 			System.arraycopy(realParts, 0, k, eq.length, parts);
@@ -714,6 +944,11 @@ class TorsoController extends RuneLiteObjectController
 		k[n + 3] = p.getPoseAnimationFrame();
 		k[n + 4] = p.getIdlePoseAnimation();
 		k[n + 5] = purple ? 1 : 0;
+		readSmoothing(p);
+		k[n + 6] = smoothed ? 1 : 0;
+		k[n + 7] = passed(actionTime);
+		k[n + 8] = passed(poseTime);
+		k[n + 9] = p.getAnimation() != -1 && p.getAnimationFrame() == 0 ? client.getGameCycle() : -1; // it may wait or start now
 		return k;
 	}
 
@@ -784,6 +1019,10 @@ class TorsoController extends RuneLiteObjectController
 		int[] moment = moment(p);
 		boolean read = recent(bodyMoment, bodySince, moment);
 		Model real = read ? p.getModel() : null;
+		if (real != null)
+		{
+			seeGlow(real);
+		}
 		if (real != null && recent(ownMoment, ownSince, moment) && unchanged(real))
 		{
 			shared.rememberColors(real);
@@ -1168,6 +1407,9 @@ class TorsoController extends RuneLiteObjectController
 	private final java.util.Map<java.util.List<Integer>, Model> copies;
 	/** Per animation, in how many poses our copy was the same as the game's model, or -1 if it once was not. */
 	private final java.util.Map<java.util.List<Integer>, Integer> trusted;
+	/** Per animation, how often the two differed while the game smoothed it, and how often that may be only the timing. */
+	private final java.util.Map<java.util.List<Integer>, Integer> doubts = recent(200);
+	private static final int MOST_DOUBTS = 4;
 	/** In how many poses it must be the same before the game is no longer asked, and what counts as the same. */
 	private static final int ENOUGH = 2;
 	private static final float SAME = 0.05f;
@@ -1268,7 +1510,7 @@ class TorsoController extends RuneLiteObjectController
 		}
 		shownCount = count;
 		java.util.List<Integer> pose = key(outfit, shownCount, p.getAnimation(), p.getAnimationFrame(),
-			p.getPoseAnimation(), p.getPoseAnimationFrame(), p.getIdlePoseAnimation());
+			p.getPoseAnimation(), p.getPoseAnimationFrame(), p.getIdlePoseAnimation(), smoothed ? 1 : 0, passed(actionTime), passed(poseTime), held ? 1 : 0);
 		Ranges r = knownRanges.get(rangesKey(outfit, shownCount));
 		float[][] known = r == null ? null : knownPoses.get(pose);
 		if (known != null)
@@ -1303,10 +1545,11 @@ class TorsoController extends RuneLiteObjectController
 			knownRanges.put(rangesKey(outfit, shownCount), r);
 		}
 		shownFaces = r.shown;
-		java.util.List<Integer> moves = key(outfit, shownCount, p.getAnimation(), p.getPoseAnimation(), p.getIdlePoseAnimation());
+		java.util.List<Integer> moves = key(outfit, shownCount, p.getAnimation(), p.getPoseAnimation(), p.getIdlePoseAnimation(), held ? 1 : 0);
 		int trust = trusted.getOrDefault(moves, 0);
 		float[][] copied = trust < 0 || r.real == null ? null : fromCopy(p, r);
-		if (copied != null && (quick || trust >= ENOUGH))
+		boolean sure = sureOfPose(p); // otherwise the two may differ only by a moment
+		if (copied != null && (quick || trust >= ENOUGH || !sure))
 		{
 			ownAt = copied;
 			return;
@@ -1318,6 +1561,14 @@ class TorsoController extends RuneLiteObjectController
 				eq[realSlots[i]] = realParts[i];
 			}
 			tell(comp);
+			if (faces(p) != r.realCount && faces(p) == shownCount)
+			{
+				// in some attacks that put something else in the hands, the game goes on giving the model shown
+				copied = r.real == null ? null : fromCopy(p, r);
+				ownAt = copied == null ? ownAt : copied;
+				trusted.put(moves, ENOUGH); // asking again each time would only make the game build models
+				return;
+			}
 			if (faces(p) != r.realCount)
 			{
 				r.realCount = faces(p);
@@ -1335,10 +1586,19 @@ class TorsoController extends RuneLiteObjectController
 			}
 			if (m != null)
 			{
-				knownPoses.put(pose, ownAt);
-				if (copied != null)
+				boolean same = copied != null && same(copied, ownAt);
+				// with smoothing the game can now and then be a moment further than we think
+				boolean mistimed = copied != null && !same && smoothed && doubts.merge(moves, 1, Integer::sum) <= MOST_DOUBTS;
+				if (same)
 				{
-					boolean same = same(copied, ownAt);
+					doubts.remove(moves); // only some in a row mean that the copy is wrong
+				}
+				if (sure && !mistimed)
+				{
+					knownPoses.put(pose, ownAt);
+				}
+				if (copied != null && !mistimed)
+				{
 					trusted.put(moves, same ? trust + 1 : -1);
 					if (!same)
 					{
@@ -1446,14 +1706,14 @@ class TorsoController extends RuneLiteObjectController
 	/** What the player has on and in the hands: what an action puts there can have as many faces as the player's own. */
 	private java.util.List<Integer> rangesKey(int[] outfit, int count)
 	{
-		Animation a = action == null ? null : action.getAnimation();
+		Animation a = action == null || held ? null : action.getAnimation();
 		return key(outfit, count, a == null ? -1 : a.getLeftHandItem(), a == null ? -1 : a.getRightHandItem());
 	}
 
 	/** Some actions put something else in the hands. */
 	private void hold(int[] outfit)
 	{
-		if (action != null)
+		if (action != null && !held)
 		{
 			int weapon = net.runelite.api.kit.KitType.WEAPON.getIndex(), shield = net.runelite.api.kit.KitType.SHIELD.getIndex();
 			outfit[shield] = held(action.getAnimation().getLeftHandItem(), outfit[shield]);
@@ -2365,6 +2625,7 @@ class TorsoController extends RuneLiteObjectController
 	 */
 	private int[] findBodyFaces(Model real)
 	{
+		headMissing = false;
 		int[][] b = {body.getFaceIndices1(), body.getFaceIndices2(), body.getFaceIndices3()};
 		int[][] r = {real.getFaceIndices1(), real.getFaceIndices2(), real.getFaceIndices3()};
 		int[] match = new int[faceRegion.length];
@@ -2387,6 +2648,7 @@ class TorsoController extends RuneLiteObjectController
 				log.debug("default body: part {} not found by shape", faceRegion[from]);
 				if (faceRegion[from] == ArmourRig.HEAD)
 				{
+					headMissing = true;
 					continue;
 				}
 				return null;
@@ -2467,6 +2729,85 @@ class TorsoController extends RuneLiteObjectController
 
 	/** Where the drawn models are also shown; null if nowhere. */
 	EquipmentScreen screen;
+	/** Keeps overlays off the armour if you asked another plugin for that; null for others. */
+	BelowPlayer below;
+
+	/** The colour the game gives the whole player now, such as red when Nex marks you: hue, saturation, lightness, how much. */
+	private final byte[] glow = new byte[4];
+	/** The model that has that colour now, its colours before and with it. */
+	private Model glowing;
+	private final int[][] plain = new int[3][], coloured = new int[3][];
+
+	/** The game colours its own model of the player, also your own items, but it doesn't know the armour. */
+	private void seeGlow(Model real)
+	{
+		glow[0] = real.getOverrideHue();
+		glow[1] = real.getOverrideSaturation();
+		glow[2] = real.getOverrideLuminance();
+		glow[3] = real.getOverrideAmount();
+	}
+
+	private Model glow(Model m)
+	{
+		if (m == null || glow[3] <= 0)
+		{
+			return m;
+		}
+		int[][] c = colors(m);
+		short[] textures = m.getFaceTextures();
+		for (int i = 0; i < 3; i++)
+		{
+			plain[i] = c[i].clone();
+			for (int f = 0; f < m.getFaceCount(); f++)
+			{
+				if (c[i][f] >= 0 && (textures == null || textures[f] == -1)) // below 0 it is no colour
+				{
+					c[i][f] = glow(c[i][f]);
+				}
+			}
+			coloured[i] = c[i].clone();
+		}
+		glowing = m;
+		return m;
+	}
+
+	/** As the game does it. */
+	private int glow(int color)
+	{
+		int hue = color >> 10 & 63, sat = color >> 7 & 7, light = color & 127, much = glow[3] & 0xFF;
+		hue += glow[0] == -1 ? 0 : much * (glow[0] - hue) >> 7;
+		sat += glow[1] == -1 ? 0 : much * (glow[1] - sat) >> 7;
+		light += glow[2] == -1 ? 0 : much * (glow[2] - light) >> 7;
+		return (hue << 10 | sat << 7 | light) & 0xFFFF;
+	}
+
+	/** Gives the armour its own colours back, except where they were changed since. */
+	private void unglow()
+	{
+		if (glowing == null)
+		{
+			return;
+		}
+		int[][] c = colors(glowing);
+		glowing = null;
+		for (int i = 0; i < 3; i++)
+		{
+			for (int f = 0; f < Math.min(c[i].length, plain[i].length); f++)
+			{
+				c[i][f] = c[i][f] == coloured[i][f] ? plain[i][f] : c[i][f];
+			}
+		}
+	}
+
+	/** See {@link PlayerController#tick}. */
+	@Override
+	public void tick(int ticks)
+	{
+		if (player != null)
+		{
+			PlayerController.follow(client, this, player);
+		}
+	}
 
 	/** Removed: the game may still draw us once, when the player has the real clothes back. */
 	boolean removed;
@@ -2474,6 +2815,7 @@ class TorsoController extends RuneLiteObjectController
 	@Override
 	public Model getModel()
 	{
+		unglow(); // it may be asked for more than once a frame
 		if (removed)
 		{
 			return null;
@@ -2485,7 +2827,12 @@ class TorsoController extends RuneLiteObjectController
 		}
 		m = toCamera(m);
 		sleevesNearer(m);
-		return m == armour && m != null && solid != null && quick ? solidNow() : m;
+		m = m == armour && m != null && solid != null && quick ? solidNow() : m;
+		if (below != null)
+		{
+			below.keep(m, true, this);
+		}
+		return glow(m);
 	}
 
 	/** The armour without see-through faces, for the others: it is drawn much faster. Null if there is none. */

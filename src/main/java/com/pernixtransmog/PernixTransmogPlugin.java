@@ -29,6 +29,7 @@ import net.runelite.api.coords.WorldArea;
 import net.runelite.api.events.BeforeRender;
 import net.runelite.api.events.GameStateChanged;
 import net.runelite.api.events.PlayerChanged;
+import net.runelite.api.events.PostClientTick;
 import net.runelite.api.events.PostItemComposition;
 import net.runelite.api.gameval.InventoryID;
 import net.runelite.api.gameval.ItemID;
@@ -43,6 +44,7 @@ import net.runelite.client.events.ConfigChanged;
 import net.runelite.client.party.PartyService;
 import net.runelite.client.plugins.Plugin;
 import net.runelite.client.plugins.PluginDescriptor;
+import net.runelite.client.plugins.PluginManager;
 import net.runelite.client.ui.overlay.Overlay;
 import net.runelite.client.ui.overlay.OverlayLayer;
 import net.runelite.client.ui.overlay.OverlayManager;
@@ -237,6 +239,9 @@ public class PernixTransmogPlugin extends Plugin
 	/** Whether the game is drawing the world now. */
 	private boolean worldDrawing;
 	private EquipmentScreen equipmentScreen;
+	private BelowPlayer belowPlayer;
+	@Inject
+	private PluginManager pluginManager;
 	@Inject
 	private OverlayManager overlayManager;
 
@@ -333,6 +338,8 @@ public class PernixTransmogPlugin extends Plugin
 		equipmentScreen = new EquipmentScreen(client);
 		overlayManager.add(equipmentScreen);
 		overlayManager.add(afterScene);
+		belowPlayer = new BelowPlayer(client, pluginManager, configManager);
+		overlayManager.add(belowPlayer);
 		items = new PernixItems(client);
 		purple = new PurpleItems(client);
 		clientThread.invoke(() -> items.show(config.pernixItems()));
@@ -344,6 +351,7 @@ public class PernixTransmogPlugin extends Plugin
 		renderCallbackManager.unregister(skipPlayer);
 		overlayManager.remove(equipmentScreen);
 		overlayManager.remove(afterScene);
+		overlayManager.remove(belowPlayer);
 		clientThread.invoke(() ->
 		{
 			equipmentScreen.restore();
@@ -404,6 +412,23 @@ public class PernixTransmogPlugin extends Plugin
 		}
 	}
 
+	/** Animation smoothing goes by how long a frame has been shown, which only shows by looking every game cycle; also while it is off, to be right at once when it is turned on. */
+	@Subscribe
+	public void onPostClientTick(PostClientTick e)
+	{
+		if (me != null && me.registered)
+		{
+			me.armour.watchFrames();
+		}
+		for (Wearer w : others.values())
+		{
+			if (w.registered)
+			{
+				w.armour.watchFrames();
+			}
+		}
+	}
+
 	@Subscribe
 	public void onBeforeRender(BeforeRender e)
 	{
@@ -448,6 +473,9 @@ public class PernixTransmogPlugin extends Plugin
 		}
 	}
 
+	/** For how many game cycles someone keeps the real clothes if the game does not show the body under the armour. */
+	private static final int REST = 100;
+
 	/** Puts the default body in place of a player's Masori and shows the armour over it. */
 	private void dress(Wearer w)
 	{
@@ -477,7 +505,13 @@ public class PernixTransmogPlugin extends Plugin
 			learnJaw(comp.isFemale(), fromGame);
 		}
 		boolean creature = comp.getTransformedNpcId() != -1; // as by a monkey greegree
-		if (w.any() && (creature || !armourReady(w, comp.isFemale())))
+		if (w.armour != null && w.armour.lost)
+		{
+			w.armour.lost = false;
+			w.restUntil = client.getGameCycle() + REST;
+		}
+		boolean resting = client.getGameCycle() < w.restUntil;
+		if (w.any() && (creature || resting || !armourReady(w, comp.isFemale())))
 		{
 			w.hood = w.body = w.legs = false; // leave everything to the game, also until all is downloaded
 		}
@@ -496,7 +530,7 @@ public class PernixTransmogPlugin extends Plugin
 			}
 		}
 		int[] worn = w.hidden;
-		if (late && w.last != null)
+		if (late && w.last != null && w.armour != null)
 		{
 			// the game would draw the outfit before this one, and all that is read from it would be wrong
 			w.fresh = real;
@@ -538,6 +572,20 @@ public class PernixTransmogPlugin extends Plugin
 	private static final int MOST_WAIT = 250;
 	/** At most this many others are shown in Pernix, as each costs a little of the frame rate. */
 	private static final int MOST_OTHERS = 60;
+	/** With animation smoothing on, the armour of this many of the nearest others is as smooth as yours; of the rest a bit less. */
+	private static final int MOST_SMOOTH = 30;
+
+	private Set<Player> nearest(Player p, List<Player> found)
+	{
+		if (found.size() <= MOST_SMOOTH || client.getAnimationInterpolationFilter() == null)
+		{
+			return new HashSet<>(found);
+		}
+		LocalPoint at = p.getLocalLocation();
+		List<Player> near = new ArrayList<>(found);
+		near.sort(Comparator.comparingInt(o -> at.distanceTo(o.getLocalLocation())));
+		return new HashSet<>(near.subList(0, MOST_SMOOTH));
+	}
 
 	private void dressOthers(Player p)
 	{
@@ -565,7 +613,7 @@ public class PernixTransmogPlugin extends Plugin
 				.thenComparingInt(o -> at.distanceTo(o.getLocalLocation())));
 			found = found.subList(0, Math.min(found.size(), MOST_OTHERS));
 		}
-		Set<Player> keep = new HashSet<>(found);
+		Set<Player> keep = new HashSet<>(found), near = nearest(p, found);
 		for (Iterator<Wearer> i = others.values().iterator(); i.hasNext(); )
 		{
 			Wearer w = i.next();
@@ -608,6 +656,10 @@ public class PernixTransmogPlugin extends Plugin
 			else
 			{
 				dress(w);
+				if (w.armour != null)
+				{
+					w.armour.every = near.contains(o) ? 1 : 2;
+				}
 				LocalPoint at = w.registered ? o.getLocalLocation() : null;
 				if (at != null && centred(at) && oneTile(o))
 				{
@@ -858,6 +910,7 @@ public class PernixTransmogPlugin extends Plugin
 			{
 				w.armour.wornBy(w.player);
 				w.armour.screen = w.me ? equipmentScreen : null;
+				w.armour.below = w.me ? belowPlayer : null;
 				w.armour.quick = !w.me;
 				w.copy = new PlayerController(client, w.armour, w.me);
 				w.copy.setRadius(60);
@@ -915,16 +968,8 @@ public class PernixTransmogPlugin extends Plugin
 		armour.show(w.hood, w.body, w.legs, ownFace());
 		armour.realOutfit(SLOTS, worn);
 		armour.purple = config.purpleItems();
-		LocalPoint lp = p.getLocalLocation();
-		int plane = p.getWorldView().getPlane();
-		armour.setLocation(lp, plane);
-		// like the game: on a slope a character stands on the highest ground under its feet
-		// and some stances and actions are drawn a little higher
-		armour.setZ(Perspective.getFootprintTileHeight(client, lp, plane, p.getFootprintSize()) - p.getAnimationHeightOffset());
-		armour.setOrientation(p.getCurrentOrientation());
-		w.copy.setLocation(lp, plane);
-		w.copy.setZ(armour.getZ());
-		w.copy.setOrientation(armour.getOrientation());
+		PlayerController.follow(client, armour, p);
+		PlayerController.follow(client, w.copy, p);
 		armour.nearer = w.me ? nearer(p) : 0;
 		if (!w.registered)
 		{
@@ -952,14 +997,12 @@ public class PernixTransmogPlugin extends Plugin
 			}
 			if (of == null)
 			{
-				of = new EffectController(a);
+				of = new EffectController(client, w.player, a);
 				w.effects.add(of);
 				client.registerRuneLiteObject(of);
 			}
 			of.present = true;
-			of.setLocation(w.copy.getLocation(), w.copy.getLevel());
-			of.setZ(w.copy.getZ());
-			of.setOrientation(w.copy.getOrientation());
+			PlayerController.follow(client, of, w.player);
 		}
 		hideEffects(w, false);
 	}
